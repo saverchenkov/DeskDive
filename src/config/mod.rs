@@ -364,6 +364,14 @@ pub struct ProviderConfig {
     pub region: Option<QwenRegion>,
     pub workspace_id: Option<String>,
     pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub model: Option<String>,
     pub api_key_env: Option<String>,
     pub credential_name: Option<String>,
@@ -801,7 +809,7 @@ fn reference(name: &str, env: bool) -> Result<(), ModelError> {
     Ok(())
 }
 
-pub const PROVIDER_KINDS: [&str; 15] = [
+pub const PROVIDER_KINDS: [&str; 16] = [
     "openai-compat",
     "openai-responses",
     "anthropic",
@@ -817,6 +825,7 @@ pub const PROVIDER_KINDS: [&str; 15] = [
     "openai-grounding",
     "vla-msgpack",
     "aggregate",
+    "acp",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -912,6 +921,10 @@ impl ProviderConfig {
         ProfileConfig {
             adapter: adapter.into(),
             model: self.model.clone(),
+            executable: self.executable.clone(),
+            argv: self.argv.clone(),
+            working_dir: self.working_dir.clone(),
+            agent: self.agent.clone(),
             cache: self.cache.clone(),
             endpoint: if self.endpoint.is_none() && engine.is_known_local_engine() {
                 crate::models::Catalog::builtin()
@@ -967,6 +980,9 @@ impl ProviderConfig {
             self.workspace_id.as_deref(),
             self.model.as_deref(),
             self.endpoint.as_deref(),
+            self.executable.as_deref(),
+            self.working_dir.as_deref(),
+            self.agent.as_deref(),
             self.reasoning_effort.as_deref(),
             self.voice.as_deref(),
             self.vision_detail.as_deref(),
@@ -976,9 +992,29 @@ impl ProviderConfig {
         ]
         .into_iter()
         .flatten()
+        .chain(self.argv.iter().map(String::as_str))
         .any(looks_secret)
         {
             return Err(invalid("Remove literal credentials from provider settings"));
+        }
+        if self
+            .executable
+            .as_deref()
+            .into_iter()
+            .chain(self.working_dir.as_deref())
+            .chain(self.agent.as_deref())
+            .chain(self.argv.iter().map(String::as_str))
+            .any(|s| s.contains(['\0', '\r', '\n']))
+        {
+            return Err(invalid("Invalid ACP executable or arguments"));
+        }
+        if (self.kind.trim() == "acp" || self.protocol.as_deref() == Some("acp"))
+            && self
+                .executable
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(invalid("ACP provider requires a non-empty 'executable'"));
         }
         self.validate_references()?;
         if let Some(tag) = &self.transcription_language {

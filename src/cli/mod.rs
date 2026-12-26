@@ -282,6 +282,14 @@ pub struct ProviderFields {
     #[arg(long)]
     endpoint: Option<String>,
     #[arg(long)]
+    executable: Option<String>,
+    #[arg(long = "argv")]
+    argv: Vec<String>,
+    #[arg(long)]
+    working_dir: Option<String>,
+    #[arg(long)]
+    agent: Option<String>,
+    #[arg(long)]
     model: Option<String>,
     #[arg(long)]
     api_key_env: Option<String>,

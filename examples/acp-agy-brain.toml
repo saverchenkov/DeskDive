@@ -1,0 +1,25 @@
+# Example DeskDive configuration driving the Brain directly via Antigravity ACP (`agy acp`)
+version = 1
+
+[providers.whisper-local]
+kind = "openai-transcribe"
+endpoint = "http://127.0.0.1:8081/v1"
+model = "whisper-1"
+transcription_language = "en"
+
+[providers.agy-acp]
+kind = "acp"
+executable = "agy"
+argv = ["acp", "--include-default-customizations=false", "--disable-telemetry"]
+model = "gemini-helium-low"
+vision_max_edge = 1920
+timeout_secs = 120
+# Optional minimal custom agent (see examples/deskdive-brain.md):
+# agent = "deskdive-brain"
+
+[routing]
+speech = "whisper-local"
+brain = "agy-acp"
+decide = "local"
+motor = "direct"
+verify = "os"

@@ -1,4 +1,5 @@
 //! Provider clients speak the same streaming event contract to control.
+pub mod acp;
 pub(crate) mod anthropic;
 pub(crate) mod chat;
 pub(crate) mod deepseek;
@@ -261,6 +262,9 @@ pub fn build_with_vision(
 ) -> Result<Arc<dyn Brain>, ModelError> {
     if profile.adapter == "disabled" {
         return Ok(Arc::clone(&DISABLED));
+    }
+    if profile.adapter == "acp" {
+        return Ok(Arc::new(acp::AcpBrain::new(profile, motor, vision)?));
     }
     if profile.adapter == "qwen-omni-realtime" {
         return qwen_omni_realtime::build(profile, api_key, motor);

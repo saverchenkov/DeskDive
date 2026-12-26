@@ -310,6 +310,12 @@ impl ProviderFields {
             provider.kind = kind;
         }
         provider.endpoint = self.endpoint.or(provider.endpoint);
+        provider.executable = self.executable.or(provider.executable);
+        if !self.argv.is_empty() {
+            provider.argv = self.argv;
+        }
+        provider.working_dir = self.working_dir.or(provider.working_dir);
+        provider.agent = self.agent.or(provider.agent);
         provider.model = self.model.or(provider.model);
         provider.protocol = self.protocol.or(provider.protocol);
         provider.api_key_env = self.api_key_env.or(provider.api_key_env);
@@ -379,7 +385,31 @@ pub async fn dispatch_provider(path: &Path, action: ProviderCommand) -> Result<V
                 app.providers.get(&name).cloned()
             }
             .ok_or_else(|| ModelError::Config("Provider does not exist".into()))?;
-            let mut url = provider.profile().probe_url()?;
+            let profile = provider.profile();
+            if profile.adapter == "acp" {
+                let probe = match crate::models::brain::acp::probe(&profile).await {
+                    Ok(elapsed) => ProviderProbeResult {
+                        status: ProbeStatus::Ok,
+                        latency_ms: Some(elapsed.as_millis() as u64),
+                        stage: ProbeStage::Endpoint,
+                        http_status: None,
+                    },
+                    Err(ModelError::DeadlineExceeded) => ProviderProbeResult {
+                        status: ProbeStatus::Failed,
+                        latency_ms: None,
+                        stage: ProbeStage::Timeout,
+                        http_status: None,
+                    },
+                    Err(_) => ProviderProbeResult {
+                        status: ProbeStatus::Failed,
+                        latency_ms: None,
+                        stage: ProbeStage::Endpoint,
+                        http_status: None,
+                    },
+                };
+                return to_value(probe).map_err(|e| ModelError::Config(e.to_string()));
+            }
+            let mut url = profile.probe_url()?;
             url.set_query(None);
             let ws = matches!(url.scheme(), "ws" | "wss");
             let start = std::time::Instant::now();

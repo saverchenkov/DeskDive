@@ -133,6 +133,9 @@ pub(super) fn protocol(kind: &str, ui: Ui) -> String {
     if kind == REALTIME {
         return ui.text(K::ProtocolOpenAiRealtime).into();
     }
+    if kind == "acp" {
+        return "ACP (stdio)".into();
+    }
     if kind == "vlx" {
         return format!("{} / VLX", ui.text(K::ProtocolSystemOne));
     }
@@ -140,7 +143,8 @@ pub(super) fn protocol(kind: &str, ui: Ui) -> String {
         PROVIDER_KINDS
             .iter()
             .position(|&name| name == kind)
-            .map_or(K::SetupCustom, |i| keys[i]),
+            .and_then(|i| keys.get(i).copied())
+            .unwrap_or(K::SetupCustom),
     )
     .into()
 }

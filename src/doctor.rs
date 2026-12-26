@@ -1044,6 +1044,24 @@ pub(crate) async fn models(
         ) {
             continue;
         }
+        if profile.adapter == "acp" {
+            let exe = profile.executable.as_deref().unwrap_or("acp");
+            match deskdive::models::brain::acp::probe(&profile).await {
+                Ok(elapsed) => report.check(
+                    format!("ACP ({exe})"),
+                    true,
+                    format!("initialize ok ({} ms)", elapsed.as_millis()),
+                    "",
+                ),
+                Err(error) => report.check(
+                    format!("ACP ({exe})"),
+                    false,
+                    error.to_string(),
+                    "Verify the ACP executable is on PATH and supports ACP protocolVersion 1",
+                ),
+            }
+            continue;
+        }
         let Ok(url) = profile.probe_url() else {
             report.check(
                 DoctorCheckEndpoint,
@@ -1256,6 +1274,21 @@ pub async fn run(
                 profile.adapter.as_str(),
                 "disabled" | "os" | "direct" | "local" | "passthrough"
             ) {
+                continue;
+            }
+            if profile.adapter == "acp" {
+                let result = deskdive::models::brain::acp::probe(&profile).await;
+                let detail = match &result {
+                    Ok(elapsed) => format!("{name} ACP initialize ok ({} ms)", elapsed.as_millis()),
+                    Err(error) => format!("{name} {error}"),
+                };
+                report.check(
+                    CheckText::translated("routed_reachability", DoctorCheckRoutedReachability)
+                        .with_context(name),
+                    result.is_ok(),
+                    detail,
+                    "Verify the ACP executable is installed and signed in",
+                );
                 continue;
             }
             let realtime = matches!(

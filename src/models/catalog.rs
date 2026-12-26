@@ -33,6 +33,7 @@ pub enum EnginePresetId {
     LegacyVlx,
     Dexter,
     Aggregate,
+    Acp,
     Custom,
 }
 
@@ -64,6 +65,7 @@ impl EnginePresetId {
             "vlx" | "os_then_vlx" | "systemone" => Self::LegacyVlx,
             "dexter" | "vla-msgpack" => Self::Dexter,
             "aggregate" => Self::Aggregate,
+            "acp" => Self::Acp,
             _ => Self::Custom,
         }
     }
@@ -89,6 +91,7 @@ impl EnginePresetId {
             Self::LegacyVlx => "vlx",
             Self::Dexter => "dexter",
             Self::Aggregate => "aggregate",
+            Self::Acp => "acp",
             Self::Custom => "custom",
         }
     }
@@ -106,6 +109,7 @@ impl EnginePresetId {
                 | Self::LlamaCpp
                 | Self::LegacyVlx
                 | Self::Dexter
+                | Self::Acp
         )
     }
 }
@@ -129,6 +133,7 @@ pub enum WireProtocol {
     LegacyVlx,
     VlaMsgpack,
     Aggregate,
+    Acp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -160,6 +165,7 @@ impl WireProtocol {
             "legacy-vlx" | "vlx" | "os_then_vlx" => Some(Self::LegacyVlx),
             "vla-msgpack" | "dexter" => Some(Self::VlaMsgpack),
             "aggregate" => Some(Self::Aggregate),
+            "acp" => Some(Self::Acp),
             _ => None,
         }
     }
@@ -183,6 +189,7 @@ impl WireProtocol {
             Self::LegacyVlx => "legacy-vlx",
             Self::VlaMsgpack => "vla-msgpack",
             Self::Aggregate => "aggregate",
+            Self::Acp => "acp",
         }
     }
 
@@ -205,6 +212,7 @@ impl WireProtocol {
             Self::LegacyVlx => "vlx",
             Self::VlaMsgpack => "vla-msgpack",
             Self::Aggregate => "aggregate",
+            Self::Acp => "acp",
         }
     }
 
@@ -307,7 +315,9 @@ impl CredentialRef {
     }
 
     fn project(&self, provider: &mut ProviderConfig, endpoint: &Endpoint) {
-        provider.endpoint = Some(endpoint.0.clone());
+        if !endpoint.0.starts_with("acp://") {
+            provider.endpoint = Some(endpoint.0.clone());
+        }
         provider.api_key_env = self.env_override().map(str::to_owned);
         provider.credential_name = match self {
             Self::Stored {
@@ -541,6 +551,7 @@ impl Catalog {
             "vlx" | "os_then_vlx" | "systemone" => WireProtocol::LegacyVlx,
             "dexter" | "vla-msgpack" => WireProtocol::VlaMsgpack,
             "aggregate" => WireProtocol::Aggregate,
+            "acp" => WireProtocol::Acp,
             _ => {
                 return Err(ModelError::Config(format!(
                     "Unsupported provider kind '{kind}'"
@@ -658,6 +669,7 @@ impl Catalog {
                         | CapabilityRole::Motor
                         | CapabilityRole::Verify
                 ),
+                WireProtocol::Acp => role == CapabilityRole::Brain,
             };
         }
         match role {
@@ -709,6 +721,7 @@ impl Catalog {
                     | "llama-cpp"
                     | "llamacpp"
                     | "aggregate"
+                    | "acp"
             ),
             CapabilityRole::Decide => {
                 matches!(
@@ -936,6 +949,7 @@ pub(crate) fn resolve_endpoint(
             Some("http://127.0.0.1:8000/v1/systemone")
         }
         (_, WireProtocol::VlaMsgpack) => Some("ws://127.0.0.1:8765/ws"),
+        (_, WireProtocol::Acp) => Some("acp://localhost"),
         (_, WireProtocol::OpenAiRealtime) => Some("wss://api.openai.com/v1/realtime"),
         (
             EnginePresetId::OpenAi | EnginePresetId::OpenAiCompat,
@@ -1143,6 +1157,11 @@ fn capabilities_for(
             prompt_caching: true,
             ..Default::default()
         },
+        Acp => Capabilities {
+            vision_input: true,
+            structured_tools: true,
+            ..Default::default()
+        },
     };
     let declared = match role {
         CapabilityRole::Brain => protocol.brain_declaration(tools, duplex),
@@ -1191,7 +1210,8 @@ impl WireProtocol {
             | Self::OpenAiResponses
             | Self::AnthropicMessages
             | Self::GeminiHttp
-            | Self::OllamaChat => CapabilityDeclaration {
+            | Self::OllamaChat
+            | Self::Acp => CapabilityDeclaration {
                 vision_input: VisionInput::Still,
                 structured_tools: StructuredTools::Declared,
                 ..Default::default()

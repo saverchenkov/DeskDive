@@ -104,6 +104,18 @@ impl RoutingConfig {
 }
 
 fn validate(profile: &ProfileConfig) -> Result<(), ModelError> {
+    if profile.adapter == "acp" {
+        if profile
+            .executable
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(ModelError::Config(
+                "ACP provider requires a non-empty 'executable'".into(),
+            ));
+        }
+        return Ok(());
+    }
     if matches!(profile.adapter.as_str(), "gemini-http" | "gemini-live") {
         let live = (profile.adapter == "gemini-live").then(brain::Vision::default);
         brain::gemini_http::generation_config(profile, live)?;
@@ -847,6 +859,9 @@ fn assemble_bundle(
             motor_mode,
             blocks,
         )?,
+        Some(WireProtocol::Acp) => {
+            Arc::new(brain::acp::AcpBrain::new(&brain_profile, motor_mode, vision)?.routed(blocks))
+        }
         _ if brain_profile.adapter == "disabled" => brain::build(&brain_profile, None)?,
         _ if billing
             .route()
