@@ -6,6 +6,7 @@ pub(crate) mod deepseek;
 pub(crate) mod echo;
 pub(crate) mod gemini_http;
 pub(super) mod gemini_live;
+pub mod hierarchical;
 pub mod history;
 pub(super) mod media;
 pub(crate) mod ollama;
@@ -251,6 +252,10 @@ pub use trace::{with_standalone_trace, with_standalone_trace_sink};
 
 pub(crate) fn gemini_http_operational() -> bool {
     gemini_http::OPERATIONAL
+}
+
+pub(in crate::models) fn current_steering_note() -> Option<String> {
+    hierarchical::current_steering_note()
 }
 
 /// Apply the selected brain role's viewport independently of motor and verify.

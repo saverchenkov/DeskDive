@@ -409,6 +409,43 @@ pub async fn dispatch_provider(path: &Path, action: ProviderCommand) -> Result<V
                 };
                 return to_value(probe).map_err(|e| ModelError::Config(e.to_string()));
             }
+            if profile.adapter == "hierarchical" {
+                let start = std::time::Instant::now();
+                let mut ok = true;
+                for child_name in [profile.planner.as_deref(), profile.executor.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(child) = app.providers.get(child_name) else {
+                        ok = false;
+                        break;
+                    };
+                    let cp = child.profile();
+                    let child_ok = if cp.adapter == "acp" {
+                        crate::models::brain::acp::probe(&cp).await.is_ok()
+                    } else if let Ok(mut u) = cp.probe_url() {
+                        u.set_query(None);
+                        diagnostics::probe(&u).await.is_ok()
+                    } else {
+                        false
+                    };
+                    if !child_ok {
+                        ok = false;
+                        break;
+                    }
+                }
+                let probe = ProviderProbeResult {
+                    status: if ok {
+                        ProbeStatus::Ok
+                    } else {
+                        ProbeStatus::Failed
+                    },
+                    latency_ms: Some(start.elapsed().as_millis() as u64),
+                    stage: ProbeStage::Endpoint,
+                    http_status: None,
+                };
+                return to_value(probe).map_err(|e| ModelError::Config(e.to_string()));
+            }
             let mut url = profile.probe_url()?;
             url.set_query(None);
             let ws = matches!(url.scheme(), "ws" | "wss");

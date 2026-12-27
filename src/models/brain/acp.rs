@@ -790,6 +790,10 @@ impl AcpBrain {
                 full_text.push_str(&sys);
                 full_text.push_str("\n\n---\n");
             }
+            if let Some(steering) = super::current_steering_note() {
+                full_text.push_str(&steering);
+                full_text.push_str("\n\n");
+            }
             full_text.push_str(&prompt_text);
             if image.is_some() && !proc.supports_image {
                 full_text.push_str(

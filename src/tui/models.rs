@@ -136,6 +136,9 @@ pub(super) fn protocol(kind: &str, ui: Ui) -> String {
     if kind == "acp" {
         return "ACP (stdio)".into();
     }
+    if kind == "hierarchical" {
+        return "Hierarchical (Planner + Executor)".into();
+    }
     if kind == "vlx" {
         return format!("{} / VLX", ui.text(K::ProtocolSystemOne));
     }

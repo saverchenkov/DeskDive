@@ -116,6 +116,22 @@ fn validate(profile: &ProfileConfig) -> Result<(), ModelError> {
         }
         return Ok(());
     }
+    if profile.adapter == "hierarchical" {
+        if profile
+            .planner
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            || profile
+                .executor
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(ModelError::Config(
+                "Hierarchical provider requires non-empty 'planner' and 'executor'".into(),
+            ));
+        }
+        return Ok(());
+    }
     if matches!(profile.adapter.as_str(), "gemini-http" | "gemini-live") {
         let live = (profile.adapter == "gemini-live").then(brain::Vision::default);
         brain::gemini_http::generation_config(profile, live)?;
@@ -403,6 +419,7 @@ struct Selected {
     gateway: Option<Arc<aggregate::Gateway>>,
     billing: Billing,
     vision: brain::Vision,
+    hierarchical_pair: Option<(Box<Selected>, Box<Selected>)>,
 }
 
 impl Transport {
@@ -424,6 +441,7 @@ impl Selected {
             gateway: None,
             billing: Billing::default(),
             vision: brain::Vision::default(),
+            hierarchical_pair: None,
         }
     }
 
@@ -534,6 +552,7 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
                 gateway,
                 billing: Billing::default(),
                 vision: brain::Vision::default(),
+                hierarchical_pair: None,
             },
         );
     }
@@ -643,12 +662,89 @@ impl super::RoutePlan {
             } else {
                 None
             };
+            let hierarchical_pair = if route.protocol == WireProtocol::Hierarchical {
+                let planner_name = provider.planner.as_deref().ok_or_else(|| {
+                    ModelError::Config("Hierarchical provider requires 'planner'".into())
+                })?;
+                let executor_name = provider.executor.as_deref().ok_or_else(|| {
+                    ModelError::Config("Hierarchical provider requires 'executor'".into())
+                })?;
+                if planner_name == route.provider_name || executor_name == route.provider_name {
+                    return Err(ModelError::Config(
+                        "Hierarchical provider cannot reference itself".into(),
+                    ));
+                }
+                let catalog = super::Catalog::builtin();
+                let build_child =
+                    |child_name: &str, disable_tools: bool| -> Result<Selected, ModelError> {
+                        let mut child_provider = app
+                            .providers
+                            .get(child_name)
+                            .ok_or_else(|| {
+                                ModelError::Config(format!(
+                                    "Hierarchical child provider '{child_name}' does not exist"
+                                ))
+                            })?
+                            .clone();
+                        if child_provider.kind.trim() == "hierarchical" {
+                            return Err(ModelError::Config(
+                                "Nested hierarchical providers are not supported".into(),
+                            ));
+                        }
+                        if child_provider.timeout_secs.is_none() {
+                            child_provider.timeout_secs = app.control.model_timeout_secs;
+                        }
+                        if disable_tools {
+                            child_provider.tools = Some(false);
+                        }
+                        let child_route = catalog.resolve_provider(
+                            child_name,
+                            &child_provider,
+                            super::CapabilityRole::Brain,
+                        )?;
+                        child_route.project_provider(&mut child_provider);
+                        let child_vision = brain::Vision::from(&child_provider);
+                        let mut child_profile = child_provider.profile();
+                        child_profile.adapter = match (child_route.protocol, child_route.engine) {
+                            (WireProtocol::OpenAiChat, EnginePresetId::DeepSeek) => "deepseek-chat",
+                            (protocol, _) => protocol.profile_adapter(),
+                        }
+                        .into();
+                        validate(&child_profile)?;
+                        let (child_key, _) = store.resolve(&child_provider)?;
+                        let child_billing = billing_for(&child_route);
+                        let child_gateway = if child_route.protocol == WireProtocol::Aggregate {
+                            Some(aggregate::Gateway::build_with_lifecycle(
+                                &child_profile,
+                                child_key.as_ref().map(SecretValue::expose),
+                                child_billing.clone(),
+                                child_profile.lifecycle.unwrap_or_default(),
+                            )?)
+                        } else {
+                            None
+                        };
+                        Ok(Selected {
+                            profile: child_profile,
+                            key: child_key,
+                            gateway: child_gateway,
+                            billing: child_billing,
+                            vision: child_vision,
+                            hierarchical_pair: None,
+                        })
+                    };
+                let planner_sel = build_child(planner_name, true)?;
+                let executor_sel = build_child(executor_name, false)?;
+                Some((Box::new(planner_sel), Box::new(executor_sel)))
+            } else {
+                None
+            };
             Ok(Selected {
                 profile,
                 key,
                 gateway,
                 billing,
                 vision,
+                hierarchical_pair,
             })
         };
 
@@ -862,6 +958,25 @@ fn assemble_bundle(
         Some(WireProtocol::Acp) => {
             Arc::new(brain::acp::AcpBrain::new(&brain_profile, motor_mode, vision)?.routed(blocks))
         }
+        Some(WireProtocol::Hierarchical) => {
+            let (planner_sel, executor_sel) =
+                brain_route.hierarchical_pair.as_ref().ok_or_else(|| {
+                    ModelError::Config(
+                        "Hierarchical Brain requires resolved planner and executor providers"
+                            .into(),
+                    )
+                })?;
+            let planner_brain =
+                build_leaf_brain(planner_sel, brain::MotorMode::Unspecified, false)?;
+            let executor_brain = build_leaf_brain(executor_sel, motor_mode, blocks)?;
+            Arc::new(brain::hierarchical::HierarchicalBrain::new(
+                planner_brain,
+                executor_brain,
+                brain_profile.steer_interval_secs,
+                brain_profile.steer_every_steps,
+                brain_profile.timeout_secs,
+            )?)
+        }
         _ if brain_profile.adapter == "disabled" => brain::build(&brain_profile, None)?,
         _ if billing
             .route()
@@ -909,6 +1024,100 @@ fn assemble_bundle(
             declared,
         },
     })
+}
+
+fn build_leaf_brain(
+    brain_route: &Selected,
+    motor_mode: brain::MotorMode,
+    blocks: bool,
+) -> Result<Arc<dyn Brain>, ModelError> {
+    let brain_profile = brain_route.for_role("openai-compat")?;
+    let key = brain_route.key();
+    let billing = brain_route.billing.clone();
+    let vision = brain_route.vision.clone();
+    let protocol =
+        brain_route.billing.route().map(|r| r.protocol).or_else(|| {
+            match brain_profile.adapter.as_str() {
+                "deepseek-chat" | "cerebras" => Some(WireProtocol::OpenAiChat),
+                name => WireProtocol::from_name(name),
+            }
+        });
+    let mut declared = billing.route().map_or_else(
+        || {
+            protocol
+                .map(|p| p.brain_declaration(brain_profile.tools, brain_profile.duplex))
+                .unwrap_or_default()
+        },
+        |route| route.capabilities.declared,
+    );
+    if brain_profile.tools == Some(false)
+        || billing
+            .route()
+            .is_some_and(|r| !r.capabilities.structured_tools)
+    {
+        declared.structured_tools = super::StructuredTools::None;
+    }
+    match protocol {
+        Some(WireProtocol::Aggregate) => Ok(brain_route
+            .gateway
+            .as_ref()
+            .unwrap()
+            .brain(motor_mode, blocks)),
+        Some(WireProtocol::OpenAiRealtime) => {
+            Ok(Arc::new(
+                wire::realtime::OpenAiRealtime::client(&brain_profile, key, motor_mode, false)?
+                    .routed(billing, blocks, declared.structured_tools),
+            ))
+        }
+        Some(WireProtocol::DashScopeRealtime) => Ok(Arc::new(
+            brain::qwen_omni_realtime::DashScopeRealtime::client(&brain_profile, key, motor_mode)?
+                .routed(billing, blocks, declared.structured_tools),
+        )),
+        Some(WireProtocol::GeminiLive) => {
+            Ok(Arc::new(
+                brain::gemini_live::Live::with_motor(&brain_profile, key, motor_mode, vision)?
+                    .routed(billing, blocks, declared.structured_tools),
+            ))
+        }
+        Some(WireProtocol::VllmOmniRealtime) => Ok(Arc::new(
+            wire::vllm_omni::client(&brain_profile, key, motor_mode)?.routed(
+                billing,
+                blocks,
+                declared.structured_tools,
+            ),
+        )),
+        Some(WireProtocol::SglangOmniRealtime) => Ok(Arc::new(
+            wire::sglang_omni::client(&brain_profile, key, motor_mode)?.routed(
+                billing,
+                blocks,
+                declared.structured_tools,
+            ),
+        )),
+        Some(WireProtocol::GeminiHttp) => brain_route.http_brain(
+            brain::gemini_http::GeminiHttp::wire(&brain_profile, key)?,
+            motor_mode,
+            blocks,
+        ),
+        Some(WireProtocol::OpenAiResponses) => brain_route.http_brain(
+            brain::responses::Responses::wire(&brain_profile, key)?,
+            motor_mode,
+            blocks,
+        ),
+        Some(WireProtocol::Acp) => Ok(Arc::new(
+            brain::acp::AcpBrain::new(&brain_profile, motor_mode, vision)?.routed(blocks),
+        )),
+        _ if brain_profile.adapter == "disabled" => brain::build(&brain_profile, None),
+        _ if billing
+            .route()
+            .is_some_and(|route| !route.http_headers.is_empty()) =>
+        {
+            brain_route.http_brain(brain_route.chat_wire()?, motor_mode, blocks)
+        }
+        _ => Ok(Arc::new(
+            brain::chat::Chat::new_with_motor(&brain_profile, key, motor_mode, vision)?
+                .routed(billing, blocks),
+        )),
+    }
 }
 
 #[cfg(test)]

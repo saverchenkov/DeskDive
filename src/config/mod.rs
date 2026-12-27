@@ -372,6 +372,14 @@ pub struct ProviderConfig {
     pub working_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_every_steps: Option<u32>,
     pub model: Option<String>,
     pub api_key_env: Option<String>,
     pub credential_name: Option<String>,
@@ -809,7 +817,7 @@ fn reference(name: &str, env: bool) -> Result<(), ModelError> {
     Ok(())
 }
 
-pub const PROVIDER_KINDS: [&str; 16] = [
+pub const PROVIDER_KINDS: [&str; 17] = [
     "openai-compat",
     "openai-responses",
     "anthropic",
@@ -826,6 +834,7 @@ pub const PROVIDER_KINDS: [&str; 16] = [
     "vla-msgpack",
     "aggregate",
     "acp",
+    "hierarchical",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -925,6 +934,10 @@ impl ProviderConfig {
             argv: self.argv.clone(),
             working_dir: self.working_dir.clone(),
             agent: self.agent.clone(),
+            planner: self.planner.clone(),
+            executor: self.executor.clone(),
+            steer_interval_secs: self.steer_interval_secs,
+            steer_every_steps: self.steer_every_steps,
             cache: self.cache.clone(),
             endpoint: if self.endpoint.is_none() && engine.is_known_local_engine() {
                 crate::models::Catalog::builtin()
@@ -983,6 +996,8 @@ impl ProviderConfig {
             self.executable.as_deref(),
             self.working_dir.as_deref(),
             self.agent.as_deref(),
+            self.planner.as_deref(),
+            self.executor.as_deref(),
             self.reasoning_effort.as_deref(),
             self.voice.as_deref(),
             self.vision_detail.as_deref(),
@@ -1015,6 +1030,20 @@ impl ProviderConfig {
                 .is_none_or(|s| s.trim().is_empty())
         {
             return Err(invalid("ACP provider requires a non-empty 'executable'"));
+        }
+        if self.kind.trim() == "hierarchical" || self.protocol.as_deref() == Some("hierarchical") {
+            if self.planner.as_deref().is_none_or(|s| s.trim().is_empty())
+                || self.executor.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(invalid(
+                    "Hierarchical provider requires non-empty 'planner' and 'executor' provider names",
+                ));
+            }
+            if self.steer_interval_secs == Some(0) || self.steer_every_steps == Some(0) {
+                return Err(invalid(
+                    "Hierarchical steer_interval_secs and steer_every_steps must be positive",
+                ));
+            }
         }
         self.validate_references()?;
         if let Some(tag) = &self.transcription_language {

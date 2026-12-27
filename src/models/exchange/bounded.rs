@@ -1011,13 +1011,23 @@ impl<C: Codec> Brain for Client<C> {
                         }
                     }
                 }
+                let mut live = snapshot
+                    .as_ref()
+                    .and_then(|s| live_context(&s.handover.live, &item));
+                if let Some(steering) = crate::models::brain::current_steering_note() {
+                    match &mut live {
+                        Some(existing) => {
+                            existing.push('\n');
+                            existing.push_str(&steering);
+                        }
+                        None => live = Some(steering),
+                    }
+                }
                 let mut turn = Turn {
                     items,
                     image: None,
                     scene: history.scene,
-                    live: snapshot
-                        .as_ref()
-                        .and_then(|s| live_context(&s.handover.live, &item)),
+                    live,
                     owner: exchange.as_ref().zip(snapshot.as_ref()),
                     offered: None,
                 };

@@ -34,6 +34,7 @@ pub enum EnginePresetId {
     Dexter,
     Aggregate,
     Acp,
+    Hierarchical,
     Custom,
 }
 
@@ -66,6 +67,7 @@ impl EnginePresetId {
             "dexter" | "vla-msgpack" => Self::Dexter,
             "aggregate" => Self::Aggregate,
             "acp" => Self::Acp,
+            "hierarchical" => Self::Hierarchical,
             _ => Self::Custom,
         }
     }
@@ -92,6 +94,7 @@ impl EnginePresetId {
             Self::Dexter => "dexter",
             Self::Aggregate => "aggregate",
             Self::Acp => "acp",
+            Self::Hierarchical => "hierarchical",
             Self::Custom => "custom",
         }
     }
@@ -110,6 +113,7 @@ impl EnginePresetId {
                 | Self::LegacyVlx
                 | Self::Dexter
                 | Self::Acp
+                | Self::Hierarchical
         )
     }
 }
@@ -134,6 +138,7 @@ pub enum WireProtocol {
     VlaMsgpack,
     Aggregate,
     Acp,
+    Hierarchical,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -166,6 +171,7 @@ impl WireProtocol {
             "vla-msgpack" | "dexter" => Some(Self::VlaMsgpack),
             "aggregate" => Some(Self::Aggregate),
             "acp" => Some(Self::Acp),
+            "hierarchical" => Some(Self::Hierarchical),
             _ => None,
         }
     }
@@ -190,6 +196,7 @@ impl WireProtocol {
             Self::VlaMsgpack => "vla-msgpack",
             Self::Aggregate => "aggregate",
             Self::Acp => "acp",
+            Self::Hierarchical => "hierarchical",
         }
     }
 
@@ -213,6 +220,7 @@ impl WireProtocol {
             Self::VlaMsgpack => "vla-msgpack",
             Self::Aggregate => "aggregate",
             Self::Acp => "acp",
+            Self::Hierarchical => "hierarchical",
         }
     }
 
@@ -315,7 +323,7 @@ impl CredentialRef {
     }
 
     fn project(&self, provider: &mut ProviderConfig, endpoint: &Endpoint) {
-        if !endpoint.0.starts_with("acp://") {
+        if !endpoint.0.starts_with("acp://") && !endpoint.0.starts_with("hierarchical://") {
             provider.endpoint = Some(endpoint.0.clone());
         }
         provider.api_key_env = self.env_override().map(str::to_owned);
@@ -552,6 +560,7 @@ impl Catalog {
             "dexter" | "vla-msgpack" => WireProtocol::VlaMsgpack,
             "aggregate" => WireProtocol::Aggregate,
             "acp" => WireProtocol::Acp,
+            "hierarchical" => WireProtocol::Hierarchical,
             _ => {
                 return Err(ModelError::Config(format!(
                     "Unsupported provider kind '{kind}'"
@@ -669,7 +678,7 @@ impl Catalog {
                         | CapabilityRole::Motor
                         | CapabilityRole::Verify
                 ),
-                WireProtocol::Acp => role == CapabilityRole::Brain,
+                WireProtocol::Acp | WireProtocol::Hierarchical => role == CapabilityRole::Brain,
             };
         }
         match role {
@@ -722,6 +731,7 @@ impl Catalog {
                     | "llamacpp"
                     | "aggregate"
                     | "acp"
+                    | "hierarchical"
             ),
             CapabilityRole::Decide => {
                 matches!(
@@ -950,6 +960,7 @@ pub(crate) fn resolve_endpoint(
         }
         (_, WireProtocol::VlaMsgpack) => Some("ws://127.0.0.1:8765/ws"),
         (_, WireProtocol::Acp) => Some("acp://localhost"),
+        (_, WireProtocol::Hierarchical) => Some("hierarchical://localhost"),
         (_, WireProtocol::OpenAiRealtime) => Some("wss://api.openai.com/v1/realtime"),
         (
             EnginePresetId::OpenAi | EnginePresetId::OpenAiCompat,
@@ -1157,7 +1168,7 @@ fn capabilities_for(
             prompt_caching: true,
             ..Default::default()
         },
-        Acp => Capabilities {
+        Acp | Hierarchical => Capabilities {
             vision_input: true,
             structured_tools: true,
             ..Default::default()
@@ -1211,7 +1222,8 @@ impl WireProtocol {
             | Self::AnthropicMessages
             | Self::GeminiHttp
             | Self::OllamaChat
-            | Self::Acp => CapabilityDeclaration {
+            | Self::Acp
+            | Self::Hierarchical => CapabilityDeclaration {
                 vision_input: VisionInput::Still,
                 structured_tools: StructuredTools::Declared,
                 ..Default::default()

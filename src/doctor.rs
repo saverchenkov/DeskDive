@@ -1062,6 +1062,22 @@ pub(crate) async fn models(
             }
             continue;
         }
+        if profile.adapter == "hierarchical" {
+            let p_name = profile.planner.as_deref().unwrap_or("");
+            let e_name = profile.executor.as_deref().unwrap_or("");
+            let ok = config.providers.contains_key(p_name) && config.providers.contains_key(e_name);
+            report.check(
+                format!("Hierarchical ({p_name} -> {e_name})"),
+                ok,
+                if ok {
+                    "planner and executor configured"
+                } else {
+                    "missing planner or executor provider"
+                },
+                "Ensure both planner and executor exist in [providers.*]",
+            );
+            continue;
+        }
         let Ok(url) = profile.probe_url() else {
             report.check(
                 DoctorCheckEndpoint,
@@ -1288,6 +1304,20 @@ pub async fn run(
                     result.is_ok(),
                     detail,
                     "Verify the ACP executable is installed and signed in",
+                );
+                continue;
+            }
+            if profile.adapter == "hierarchical" {
+                let p_name = profile.planner.as_deref().unwrap_or("");
+                let e_name = profile.executor.as_deref().unwrap_or("");
+                let ok =
+                    config.providers.contains_key(p_name) && config.providers.contains_key(e_name);
+                report.check(
+                    CheckText::translated("routed_reachability", DoctorCheckRoutedReachability)
+                        .with_context(name),
+                    ok,
+                    format!("{name} hierarchical ({p_name} -> {e_name})"),
+                    "Ensure both planner and executor exist in [providers.*]",
                 );
                 continue;
             }

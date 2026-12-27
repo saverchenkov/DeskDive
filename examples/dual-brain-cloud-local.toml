@@ -1,0 +1,47 @@
+# Two-layer async Brain: Cloud Supervisor (Antigravity ACP / Gemini) + Fast Local Executor (Basalt Qwen4)
+#
+# Local executor starts immediately (~45 ms TTFT) with zero waiting on the cloud.
+# In the background, the Cloud Supervisor periodically inspects the latest screenshot
+# and local action outcomes (every steer_interval_secs, every steer_every_steps actions,
+# or on 2 consecutive unverified/failed steps) and asynchronously pushes tactical
+# steering updates to the local executor.
+version = 1
+
+[providers.whisper-local]
+kind = "openai-transcribe"
+endpoint = "http://127.0.0.1:8081/v1"
+model = "whisper-1"
+transcription_language = "en"
+
+[providers.agy-acp]
+kind = "acp"
+executable = "agy"
+argv = ["acp", "--include-default-customizations=false", "--disable-telemetry", "--gemini-dir", "~/.config/deskdive/agy-brain-gemini"]
+model = "gemini-helium-low"
+vision_max_edge = 1920
+timeout_secs = 120
+
+[providers.basalt-qwen4]
+kind = "openai-compat"
+endpoint = "http://127.0.0.1:8080/v1"
+model = "qwen4-35b-a3b-heretic"
+thinking = false
+reasoning_effort = "none"
+vision_max_edge = 1920
+timeout_secs = 240
+
+[providers.dual-brain]
+kind = "hierarchical"
+planner = "agy-acp"
+executor = "basalt-qwen4"
+steer_interval_secs = 8
+steer_every_steps = 4
+vision_max_edge = 1920
+timeout_secs = 240
+
+[routing]
+speech = "whisper-local"
+brain = "dual-brain"
+decide = "local"
+motor = "direct"
+verify = "os"
