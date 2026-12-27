@@ -578,6 +578,7 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
         verifier,
         !matches!(profile.adapter.as_str(), "disabled" | "os"),
         None,
+        None,
     )
 }
 
@@ -828,10 +829,46 @@ impl super::RoutePlan {
                 VerificationPlan::Disabled | VerificationPlan::OsOnly
             ),
             Some(&app.control),
+            Some(&app.ui),
         )
     }
 }
 
+fn short_brain_label(selected: &Selected, fallback: Option<&str>) -> String {
+    if let Some(model) = selected.profile.model.as_deref() {
+        let lower = model.to_ascii_lowercase();
+        if lower.contains("helium") {
+            return "Helium".into();
+        }
+        if lower.contains("hydrogen") {
+            return "Hydrogen".into();
+        }
+        if lower.contains("neon") {
+            return "Neon".into();
+        }
+        if lower.contains("qwen4") {
+            return "Qwen4".into();
+        }
+        if lower.contains("qwen3") {
+            return "Qwen3".into();
+        }
+        if lower.contains("glimmer") {
+            return "Glimmer".into();
+        }
+        if lower.contains("flash-lite") {
+            return "Flash Lite".into();
+        }
+        if !model.trim().is_empty() {
+            return model.chars().take(18).collect();
+        }
+    }
+    fallback
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.chars().take(18).collect())
+        .unwrap_or_else(|| selected.profile.adapter.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn assemble_bundle(
     speech_route: &Selected,
     brain_route: &Selected,
@@ -840,6 +877,7 @@ fn assemble_bundle(
     verify: Arc<dyn Verify>,
     visual_verification: bool,
     control: Option<&ControlSettings>,
+    ui: Option<&crate::config::UiSettings>,
 ) -> Result<ModelBundle, ModelError> {
     let blocks = control.is_some_and(|settings| settings.action_block_enabled);
     let speech_profile = speech_route.for_role("openai-transcribe")?;
@@ -969,13 +1007,25 @@ fn assemble_bundle(
             let planner_brain =
                 build_leaf_brain(planner_sel, brain::MotorMode::Unspecified, false)?;
             let executor_brain = build_leaf_brain(executor_sel, motor_mode, blocks)?;
-            Arc::new(brain::hierarchical::HierarchicalBrain::new(
-                planner_brain,
-                executor_brain,
-                brain_profile.steer_interval_secs,
-                brain_profile.steer_every_steps,
-                brain_profile.timeout_secs,
-            )?)
+            let planner_label = short_brain_label(planner_sel, brain_profile.planner.as_deref());
+            let executor_label = short_brain_label(executor_sel, brain_profile.executor.as_deref());
+            let plan_hud_mode = ui.map_or(crate::config::PlanHudMode::Expanded, |u| u.plan_hud);
+            let hud_scale = ui.and_then(|u| u.hud_scale);
+            Arc::new(
+                brain::hierarchical::HierarchicalBrain::new(
+                    planner_brain,
+                    executor_brain,
+                    brain_profile.steer_interval_secs,
+                    brain_profile.steer_every_steps,
+                    brain_profile.timeout_secs,
+                )?
+                .with_plan_hud(
+                    planner_label,
+                    executor_label,
+                    plan_hud_mode,
+                    hud_scale,
+                ),
+            )
         }
         _ if brain_profile.adapter == "disabled" => brain::build(&brain_profile, None)?,
         _ if billing

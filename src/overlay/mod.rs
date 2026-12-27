@@ -17,6 +17,7 @@ mod layout;
 mod macos;
 mod native;
 pub mod panel;
+pub mod plan_hud;
 mod render;
 mod voice;
 pub use voice::{VoiceLine, VoicePhase};

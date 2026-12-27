@@ -631,6 +631,15 @@ pub enum HudStyle {
     TrayOnly,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanHudMode {
+    #[default]
+    Expanded,
+    Collapsed,
+    Hidden,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiSettings {
@@ -645,6 +654,7 @@ pub struct UiSettings {
     pub motion_trail: bool,
     pub hud_anchor: HudAnchor,
     pub hud_style: HudStyle,
+    pub plan_hud: PlanHudMode,
     pub onboarding_completed: bool,
     #[serde(default, skip_serializing_if = "crate::control::is_false")]
     pub wayland_hud_keyboard: bool,

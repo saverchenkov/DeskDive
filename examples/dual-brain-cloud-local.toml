@@ -45,3 +45,7 @@ brain = "dual-brain"
 decide = "local"
 motor = "direct"
 verify = "os"
+
+[ui]
+# Dual-brain Plan Visualizer overlay initial state: "expanded" | "collapsed" | "hidden"
+plan_hud = "expanded"
