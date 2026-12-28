@@ -245,7 +245,7 @@ impl ProfileConfig {
     pub fn probe_url(&self) -> Result<Url, ModelError> {
         let raw = self.endpoint_url()?;
         if self.adapter == "gemini-live" {
-            brain::gemini_live::endpoint(raw)
+            Ok(brain::gemini_live::route(self)?.0)
         } else if self.adapter == "openai-realtime" {
             wire::realtime::route(self)
         } else if self.adapter == "qwen-omni-realtime" {
@@ -297,15 +297,24 @@ pub(crate) async fn probe_socket(
         match profile.adapter.as_str() {
             "gemini-live" => {
                 let (_, model) = brain::gemini_live::route(profile)?;
-                let setup = serde_json::json!({"setup":{
-                    "model":format!("models/{model}"),
-                    "generationConfig":brain::gemini_http::generation_config(profile, Some(vision))?
-                }});
-                send(&mut socket, setup).await?;
-                let ack = receive_live(&mut socket).await?;
-                Ok(Some(
-                    ack.is_some_and(|msg| msg["setupComplete"].is_object()),
-                ))
+                if brain::gemini_duplex::is_interactions_model(model) {
+                    let setup = brain::gemini_duplex::probe_setup_payload(model, profile);
+                    send(&mut socket, setup).await?;
+                    let ack = receive_live(&mut socket).await?;
+                    Ok(Some(ack.is_some_and(|msg| {
+                        msg["event_type"] == "interaction.created"
+                    })))
+                } else {
+                    let setup = serde_json::json!({"setup":{
+                        "model":format!("models/{model}"),
+                        "generationConfig":brain::gemini_http::generation_config(profile, Some(vision))?
+                    }});
+                    send(&mut socket, setup).await?;
+                    let ack = receive_live(&mut socket).await?;
+                    Ok(Some(
+                        ack.is_some_and(|msg| msg["setupComplete"].is_object()),
+                    ))
+                }
             }
             "openai-realtime" => wire::realtime::configure(&mut socket, serde_json::json!({}))
                 .await

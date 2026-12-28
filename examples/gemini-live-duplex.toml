@@ -1,0 +1,30 @@
+# Gemini Live Duplex 1 (full-duplex voice + 1 FPS continuous screen video + parallel tools)
+# Uses Google's Live Interactions API (wss://generativelanguage.googleapis.com/v1beta/interactions/live).
+#
+# - Use `gemini-live-duplex-1` for continuous hands-free voice + 1 FPS live screen co-working
+#   (note: Duplex 1 accepts continuous audio + video only, not mid-session typed text prompts).
+# - Use `gemini-live-1` on the exact same protocol if you also want typed text prompts.
+version = 1
+
+[providers.gemini-duplex]
+kind = "gemini-live"
+model = "gemini-live-duplex-1"
+api_key_env = "GEMINI_API_KEY"
+vision_max_edge = 1280
+voice = "Puck"
+
+[providers.gemini-live-1]
+kind = "gemini-live"
+model = "gemini-live-1"
+api_key_env = "GEMINI_API_KEY"
+vision_max_edge = 1280
+voice = "Puck"
+
+[routing]
+# Routing both speech and brain to the same gemini-live provider enables native
+# full-duplex 16 kHz mic streaming + 24 kHz voice playback over one WebSocket.
+speech = "gemini-duplex"
+brain = "gemini-duplex"
+decide = "local"
+motor = "direct"
+verify = "os"

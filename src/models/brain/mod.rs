@@ -4,6 +4,7 @@ pub(crate) mod anthropic;
 pub(crate) mod chat;
 pub(crate) mod deepseek;
 pub(crate) mod echo;
+pub(super) mod gemini_duplex;
 pub(crate) mod gemini_http;
 pub(super) mod gemini_live;
 pub mod hierarchical;

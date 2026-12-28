@@ -1,0 +1,634 @@
+//! Gemini Live Interactions API (`v1beta/interactions/live`) wire codec for
+//! `gemini-live-duplex-1` (true full-duplex voice + 1 FPS screen video + parallel
+//! async tools) and `gemini-live-1` (voice + text + 1 FPS screen video + tools).
+
+use std::collections::HashMap;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use url::Url;
+
+use super::{
+    ModelError, ProfileConfig, media, tools,
+    transport::{Socket, invalid_response, receive_live as receive, send},
+};
+use crate::{
+    config::EpochSnapshot,
+    models::{
+        ContinuationTrigger, ImagePrerequisite, InteractiveCapabilities, UsageScope,
+        exchange::interactive::{
+            AudioPolicy, Completion, Event, Frames, InteractiveWire, Outbound, ToolCall,
+            instruction_parts, negotiate,
+        },
+    },
+};
+
+pub(in crate::models) const INTERACTIONS_PATH: &str = "/v1beta/interactions/live";
+
+/// Models routed over Google's Live Interactions API (`v1beta/interactions/live`)
+/// rather than the legacy `BidiGenerateContent` WebSocket endpoint.
+pub(in crate::models) fn is_interactions_model(model: &str) -> bool {
+    let bare = model.strip_prefix("models/").unwrap_or(model);
+    bare.starts_with("gemini-live-")
+}
+
+pub(in crate::models) fn endpoint(base: &str) -> Result<Url, ModelError> {
+    let mut url = super::transport::parse_endpoint(base)?;
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return Err(ModelError::Config(
+            "Gemini Live endpoint must use ws:// or wss://".into(),
+        ));
+    }
+    let path = url.path().trim_end_matches('/');
+    let prefix = path.strip_suffix(INTERACTIONS_PATH).unwrap_or(path);
+    url.set_path(&format!("{prefix}{INTERACTIONS_PATH}"));
+    Ok(url)
+}
+
+fn interactions_tools(tools_list: Vec<Value>) -> Vec<Value> {
+    tools_list
+        .into_iter()
+        .filter_map(|mut decl| {
+            tools::strip_additional_properties(&mut decl);
+            let obj = decl.as_object_mut()?;
+            let name = obj.remove("name")?;
+            let description = obj.remove("description").unwrap_or_else(|| json!(""));
+            let parameters = obj
+                .remove("parameters")
+                .unwrap_or_else(|| json!({"type":"object","properties":{}}));
+            Some(json!({
+                "type": "function",
+                "name": name,
+                "description": description,
+                "parameters": parameters
+            }))
+        })
+        .collect()
+}
+
+pub(in crate::models) fn probe_setup_payload(model: &str, profile: &ProfileConfig) -> Value {
+    let bare = model.strip_prefix("models/").unwrap_or(model);
+    let mut setup = json!({
+        "event_type": "interaction.create",
+        "model": bare,
+        "store": false
+    });
+    if let Some(gen_cfg) = generation_config(profile) {
+        setup["generation_config"] = gen_cfg;
+    }
+    setup
+}
+
+fn generation_config(profile: &ProfileConfig) -> Option<Value> {
+    let mut cfg = serde_json::Map::new();
+    if let Some(voice) = profile
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.insert(
+            "speech_config".into(),
+            json!([{"voice": voice, "language": "en-US"}]),
+        );
+    }
+    if let Some(temp) = profile.temperature {
+        cfg.insert("temperature".into(), json!(temp));
+    }
+    if let Some(top_p) = profile.top_p {
+        cfg.insert("top_p".into(), json!(top_p));
+    }
+    (!cfg.is_empty()).then_some(Value::Object(cfg))
+}
+
+fn interactions_usage(usage: &Value) -> Value {
+    let input_total = usage["total_input_tokens"].as_u64().unwrap_or(0);
+    let output_total = usage["total_output_tokens"].as_u64().unwrap_or(0);
+    let mut text_in = 0u64;
+    let mut image_in = 0u64;
+    let mut audio_in = 0u64;
+    for entry in usage["input_tokens_by_modality"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let tokens = entry["tokens"].as_u64().unwrap_or(0);
+        match entry["modality"]
+            .as_str()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("text") => text_in = text_in.saturating_add(tokens),
+            Some("image" | "video") => image_in = image_in.saturating_add(tokens),
+            Some("audio") => audio_in = audio_in.saturating_add(tokens),
+            _ => {}
+        }
+    }
+    let mut text_out = 0u64;
+    let mut audio_out = 0u64;
+    for entry in usage["output_tokens_by_modality"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let tokens = entry["tokens"].as_u64().unwrap_or(0);
+        match entry["modality"]
+            .as_str()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("text") => text_out = text_out.saturating_add(tokens),
+            Some("audio") => audio_out = audio_out.saturating_add(tokens),
+            _ => {}
+        }
+    }
+    json!({
+        "input_tokens": input_total,
+        "output_tokens": output_total,
+        "text_input_tokens": text_in,
+        "image_input_tokens": image_in,
+        "audio_input_tokens": audio_in,
+        "text_output_tokens": text_out,
+        "audio_output_tokens": audio_out,
+    })
+}
+
+#[derive(Clone)]
+pub(in crate::models) struct GeminiDuplex {
+    model: String,
+    is_duplex: bool,
+    generation_config: Option<Value>,
+    transcript_sources: HashMap<String, String>,
+    turn_active: bool,
+}
+
+impl GeminiDuplex {
+    pub(in crate::models) fn new(model: &str, profile: &ProfileConfig) -> Self {
+        let bare = model.strip_prefix("models/").unwrap_or(model).to_owned();
+        let is_duplex = bare.to_ascii_lowercase().contains("duplex");
+        Self {
+            model: bare,
+            is_duplex,
+            generation_config: generation_config(profile),
+            transcript_sources: HashMap::new(),
+            turn_active: false,
+        }
+    }
+
+    fn request(
+        &self,
+        prefix: &EpochSnapshot,
+        tools_list: Option<Vec<Value>>,
+        base: Option<&str>,
+    ) -> Value {
+        let mut setup = json!({
+            "event_type": "interaction.create",
+            "model": self.model,
+            "store": false
+        });
+        let instructions = instruction_parts(prefix, false, base).join("\n\n");
+        if !instructions.trim().is_empty() {
+            setup["system_instruction"] = json!(instructions);
+        }
+        if let Some(list) = tools_list.filter(|l| !l.is_empty()) {
+            let mapped = interactions_tools(list);
+            if !mapped.is_empty() {
+                setup["tools"] = Value::Array(mapped);
+            }
+        }
+        if let Some(gen_cfg) = &self.generation_config {
+            setup["generation_config"] = gen_cfg.clone();
+        }
+        setup
+    }
+}
+
+impl InteractiveWire for GeminiDuplex {
+    fn setup<'a>(
+        &'a mut self,
+        socket: &'a mut Socket,
+        prefix: &'a EpochSnapshot,
+        tools: Option<Vec<Value>>,
+        base: Option<&'a str>,
+    ) -> crate::models::wire::Setup<'a> {
+        Box::pin(async move {
+            let brain = tools.is_some();
+            let setup = self.request(prefix, tools, base);
+            send(socket, setup.clone()).await?;
+            let ack = receive(socket).await?.ok_or_else(invalid_response)?;
+            if ack["event_type"] == "error" {
+                let message = ack["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Gemini Live Interactions setup error");
+                return Err(ModelError::Protocol(message.into()));
+            }
+            if ack["event_type"] != "interaction.created" {
+                return Err(ModelError::Protocol(
+                    "Expected Gemini interaction.created".into(),
+                ));
+            }
+            self.transcript_sources.clear();
+            self.turn_active = false;
+            let session_meta = json!({
+                "id": ack["interaction_id"],
+                "capabilities": {
+                    "no_store": true
+                }
+            });
+            negotiate(
+                &session_meta,
+                InteractiveCapabilities {
+                    audio_input: true,
+                    audio_output: true,
+                    vision: brain,
+                    tools: setup.get("tools").is_some(),
+                    max_fps: Some(1),
+                    image_prerequisite: brain.then_some(ImagePrerequisite::None),
+                    continuation: brain.then_some(ContinuationTrigger::ToolResponse),
+                    usage: UsageScope::Live,
+                    no_store: true,
+                    ..Default::default()
+                },
+            )
+        })
+    }
+
+    fn audio_policy(&self) -> AudioPolicy {
+        AudioPolicy::Continuous
+    }
+
+    fn interrupted(&mut self) {
+        self.turn_active = false;
+    }
+
+    fn encode(&mut self, message: Outbound<'_>) -> Frames {
+        match message {
+            Outbound::Text(text) => {
+                if self.is_duplex {
+                    if !text.trim().is_empty() {
+                        tracing::warn!(
+                            target: "deskdive::models::brain::gemini_duplex",
+                            model = %self.model,
+                            "gemini-live-duplex-1 accepts continuous voice and 1 FPS video only; ignoring discrete text prompt (use microphone or gemini-live-1 for text prompts)"
+                        );
+                    }
+                    Frames::default()
+                } else {
+                    json!({
+                        "event_type": "input",
+                        "content": [{"type": "text", "text": text}]
+                    })
+                    .into()
+                }
+            }
+            Outbound::Audio(pcm) => {
+                let bytes: Vec<_> = pcm.into_iter().flat_map(i16::to_le_bytes).collect();
+                json!({
+                    "event_type": "input.audio.append",
+                    "data": STANDARD.encode(bytes)
+                })
+                .into()
+            }
+            Outbound::Image(data) => json!({
+                "event_type": "input.video.append",
+                "mime_type": "image/jpeg",
+                "data": data
+            })
+            .into(),
+            Outbound::Answers { items, .. } => {
+                let frames = items
+                    .into_iter()
+                    .map(|answer| {
+                        let is_error = answer.output.get("error").is_some_and(|e| !e.is_null());
+                        json!({
+                            "event_type": "function_result",
+                            "call_id": answer.id,
+                            "name": answer.name,
+                            "is_error": is_error,
+                            "result": answer.output
+                        })
+                    })
+                    .collect();
+                Frames {
+                    now: frames,
+                    after_screen: None,
+                }
+            }
+            Outbound::Commit
+            | Outbound::Respond
+            | Outbound::AudioVideo { .. }
+            | Outbound::PlaybackAck { .. }
+            | Outbound::Playback { .. }
+            | Outbound::Truncate { .. } => Frames::default(),
+        }
+    }
+
+    fn decode(
+        &mut self,
+        value: Value,
+        stale: &dyn Fn(Option<&str>) -> bool,
+    ) -> Result<Vec<Event>, ModelError> {
+        let mut events = Vec::new();
+        let eligible = !stale(None);
+        match value["event_type"].as_str().unwrap_or_default() {
+            "error" => {
+                let message = value["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Gemini Live Interactions error");
+                return Err(ModelError::Protocol(message.into()));
+            }
+            "go_away" | "session.go_away" => {
+                events.push(Event::Rotate);
+            }
+            "output.audio.start" => {
+                if eligible {
+                    self.turn_active = true;
+                    events.push(Event::Progress);
+                }
+            }
+            "output.audio.append" => {
+                if eligible
+                    && let Some(data) = value["data"].as_str()
+                    && !data.is_empty()
+                {
+                    self.turn_active = true;
+                    events.push(Event::Audio {
+                        pcm: media::pcm(data)?,
+                        item: None,
+                    });
+                }
+            }
+            "output.audio.stop" => {}
+            "output.transcript.start" => {
+                if let Some(id) = value["transcript_id"].as_str() {
+                    let source = value["source"].as_str().unwrap_or("model").to_owned();
+                    self.transcript_sources.insert(id.to_owned(), source);
+                }
+            }
+            "output.transcript.delta" => {
+                let text = value["text"].as_str().unwrap_or_default();
+                if !text.is_empty() {
+                    let source = value["transcript_id"]
+                        .as_str()
+                        .and_then(|id| self.transcript_sources.get(id))
+                        .map(String::as_str)
+                        .or_else(|| value["source"].as_str())
+                        .unwrap_or("model");
+                    if source == "user" {
+                        events.push(Event::Transcript(text.into()));
+                    } else if eligible {
+                        self.turn_active = true;
+                        events.push(Event::Text(text.into()));
+                    }
+                }
+            }
+            "output.transcript.stop" => {
+                if let Some(id) = value["transcript_id"].as_str()
+                    && let Some(source) = self.transcript_sources.remove(id)
+                    && source == "user"
+                {
+                    events.push(Event::Committed);
+                }
+            }
+            "function_call" => {
+                if eligible {
+                    let id = value["call_id"]
+                        .as_str()
+                        .or_else(|| value["id"].as_str())
+                        .unwrap_or_default();
+                    let name = value["name"].as_str().unwrap_or_default();
+                    if !name.is_empty() {
+                        self.turn_active = true;
+                        let args = value
+                            .get("arguments")
+                            .or_else(|| value.get("args"))
+                            .filter(|v| !v.is_null())
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        events.push(Event::Calls(vec![ToolCall {
+                            id: id.into(),
+                            name: name.into(),
+                            args: Ok(args),
+                        }]));
+                    }
+                }
+            }
+            "function_call_cancellation" => {
+                let ids: Vec<String> = value["call_ids"]
+                    .as_array()
+                    .or_else(|| value["ids"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                if !ids.is_empty() {
+                    events.push(Event::Withdraw(ids));
+                }
+            }
+            "interaction.status_update" => {
+                if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+                    events.push(Event::Usage(interactions_usage(usage)));
+                }
+                match value["status"].as_str().unwrap_or_default() {
+                    "in_progress" => {
+                        if eligible {
+                            events.push(Event::Progress);
+                        }
+                    }
+                    "cancelled" => {
+                        self.turn_active = false;
+                        events.push(Event::Interrupted);
+                    }
+                    "failed" => {
+                        self.turn_active = false;
+                        events.push(Event::Done {
+                            id: None,
+                            usage: Value::Null,
+                            status: Completion::Failed,
+                        });
+                    }
+                    "idle" | "completed" => {
+                        if std::mem::take(&mut self.turn_active) {
+                            events.push(Event::Done {
+                                id: None,
+                                usage: Value::Null,
+                                status: Completion::Completed,
+                            });
+                        }
+                    }
+                    // "requires_action" waits for client function_result; keep turn open.
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::exchange::interactive::Answer;
+
+    #[test]
+    fn routes_interactions_models_to_v1beta_interactions_live() {
+        assert!(is_interactions_model("gemini-live-duplex-1"));
+        assert!(is_interactions_model("models/gemini-live-1"));
+        assert!(!is_interactions_model("gemini-4-live"));
+        assert!(!is_interactions_model("gemini-3.8-live"));
+
+        let url = endpoint("wss://generativelanguage.googleapis.com").unwrap();
+        assert_eq!(
+            url.as_str(),
+            "wss://generativelanguage.googleapis.com/v1beta/interactions/live"
+        );
+    }
+
+    #[test]
+    fn encodes_duplex_and_live1_events_matching_live_server_schema() {
+        let mut profile = ProfileConfig::default();
+        profile.voice = Some("Puck".into());
+        let mut duplex = GeminiDuplex::new("gemini-live-duplex-1", &profile);
+        let req = duplex.request(
+            &EpochSnapshot {
+                execution_mode: crate::control::ExecutionMode::Standard,
+                anchors: Default::default(),
+                summary: String::new(),
+                memory: Default::default(),
+            },
+            Some(vec![json!({
+                "name": "click",
+                "description": "Click screen.",
+                "parameters": {"type": "object", "additionalProperties": false, "properties": {}}
+            })]),
+            Some("You are DeskDive."),
+        );
+        assert_eq!(req["event_type"], "interaction.create");
+        assert_eq!(req["model"], "gemini-live-duplex-1");
+        assert_eq!(req["store"], false);
+        assert_eq!(req["tools"][0]["type"], "function");
+        assert_eq!(req["tools"][0]["name"], "click");
+        assert!(
+            req["tools"][0]["parameters"]
+                .get("additionalProperties")
+                .is_none()
+        );
+        assert_eq!(
+            req["generation_config"]["speech_config"][0]["voice"],
+            "Puck"
+        );
+
+        // Duplex 1 drops discrete mid-session text (avoids 1007 disconnect).
+        assert!(duplex.encode(Outbound::Text("hello")).now.is_empty());
+
+        let audio = duplex.encode(Outbound::Audio(vec![0, 100])).now;
+        assert_eq!(audio[0]["event_type"], "input.audio.append");
+        assert!(audio[0]["data"].as_str().is_some());
+
+        let video = duplex.encode(Outbound::Image("abc")).now;
+        assert_eq!(video[0]["event_type"], "input.video.append");
+        assert_eq!(video[0]["mime_type"], "image/jpeg");
+        assert_eq!(video[0]["data"], "abc");
+
+        let ans = duplex
+            .encode(Outbound::Answers {
+                items: vec![Answer {
+                    id: "call_1",
+                    name: "click",
+                    output: json!({"status": "executed"}),
+                    correction: false,
+                }],
+                complete: true,
+            })
+            .now;
+        assert_eq!(ans[0]["event_type"], "function_result");
+        assert_eq!(ans[0]["call_id"], "call_1");
+        assert_eq!(ans[0]["name"], "click");
+        assert_eq!(ans[0]["is_error"], false);
+
+        // gemini-live-1 supports discrete text via `input`.
+        let mut live1 = GeminiDuplex::new("gemini-live-1", &profile);
+        let txt = live1.encode(Outbound::Text("hi")).now;
+        assert_eq!(txt[0]["event_type"], "input");
+        assert_eq!(txt[0]["content"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn decodes_function_call_audio_transcript_usage_and_idle() {
+        let mut wire = GeminiDuplex::new("gemini-live-duplex-1", &ProfileConfig::default());
+        let not_stale = |_: Option<&str>| false;
+
+        let evs = wire
+            .decode(
+                json!({
+                    "event_type": "function_call",
+                    "call_id": "call_99",
+                    "name": "click",
+                    "arguments": {"target": {"point": {"x": 0.5, "y": 0.5}}}
+                }),
+                &not_stale,
+            )
+            .unwrap();
+        assert!(matches!(&evs[0], Event::Calls(c) if c[0].id == "call_99" && c[0].name == "click"));
+
+        let _ = wire
+            .decode(
+                json!({
+                    "event_type": "output.transcript.start",
+                    "transcript_id": "tr_1",
+                    "source": "model"
+                }),
+                &not_stale,
+            )
+            .unwrap();
+        let evs = wire
+            .decode(
+                json!({
+                    "event_type": "output.transcript.delta",
+                    "transcript_id": "tr_1",
+                    "text": "Clicking center."
+                }),
+                &not_stale,
+            )
+            .unwrap();
+        assert!(matches!(&evs[0], Event::Text(t) if t == "Clicking center."));
+
+        let pcm_b64 = STANDARD.encode([1u8, 0u8, 2u8, 0u8]);
+        let evs = wire
+            .decode(
+                json!({
+                    "event_type": "output.audio.append",
+                    "data": pcm_b64
+                }),
+                &not_stale,
+            )
+            .unwrap();
+        assert!(matches!(&evs[0], Event::Audio { pcm, .. } if pcm == &vec![1i16, 2i16]));
+
+        let evs = wire
+            .decode(
+                json!({
+                    "event_type": "interaction.status_update",
+                    "status": "idle",
+                    "usage": {
+                        "total_input_tokens": 100,
+                        "total_output_tokens": 25,
+                        "input_tokens_by_modality": [{"modality": "audio", "tokens": 100}],
+                        "output_tokens_by_modality": [{"modality": "audio", "tokens": 25}]
+                    }
+                }),
+                &not_stale,
+            )
+            .unwrap();
+        assert!(matches!(&evs[0], Event::Usage(u) if u["audio_input_tokens"] == 100));
+        assert!(matches!(
+            &evs[1],
+            Event::Done {
+                status: Completion::Completed,
+                ..
+            }
+        ));
+    }
+}

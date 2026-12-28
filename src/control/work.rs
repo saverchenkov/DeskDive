@@ -94,6 +94,10 @@ impl VerifyBudget {
                 verdict: Verdict::Confirmed { .. },
                 ..
             })) => self.misses = 0,
+            Ok(ResultMsg::Verified(Evidence {
+                verdict: Verdict::Uncertain { reason },
+                ..
+            })) if reason == "Verification disabled" => return false,
             Ok(ResultMsg::Verified(_) | ResultMsg::AppliedUnverified { .. }) => self.misses += 1,
             _ => return false,
         }
@@ -1135,26 +1139,36 @@ impl Work {
                         #[cfg(windows)]
                         if name == "open_url" && self.policy.win32() {
                             let cancel = self.ctx.cancellation_token.clone();
-                            return Ok(crate::desktop::win32::Launcher::reconcile_open_url(
-                                &target,
-                                receipt,
-                                cancel,
-                                |handler| async move {
-                                    native::reconcile_foreground(self, &handler, receipt).await
-                                },
-                            )
-                            .await);
+                            let outcome = {
+                                let work = &mut *self;
+                                crate::desktop::win32::Launcher::reconcile_open_url(
+                                    &target,
+                                    receipt,
+                                    cancel,
+                                    |handler| async move {
+                                        native::reconcile_foreground(work, &handler, receipt).await
+                                    },
+                                )
+                                .await
+                            };
+                            if matches!(outcome, ResultMsg::AppliedUnverified { .. }) {
+                                let _ = self.after(receipt).await;
+                            }
+                            return Ok(outcome);
                         }
                         if name == "launch_app" && self.policy.win32() {
                             let result = native::reconcile_foreground(self, &target, receipt).await;
                             return Ok(match result {
                                 Ok(evidence) => ResultMsg::Verified(evidence),
-                                Err(error) => ResultMsg::AppliedUnverified {
-                                    receipt,
-                                    reason: format!(
-                                        "Launch dispatched. Foreground unverified: {error}"
-                                    ),
-                                },
+                                Err(error) => {
+                                    let _ = self.after(receipt).await;
+                                    ResultMsg::AppliedUnverified {
+                                        receipt,
+                                        reason: format!(
+                                            "Launch dispatched. Foreground unverified: {error}"
+                                        ),
+                                    }
+                                }
                             });
                         }
                         (receipt, None)

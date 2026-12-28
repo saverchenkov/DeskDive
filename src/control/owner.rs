@@ -471,6 +471,7 @@ pub(super) struct Owner {
     dry_run_steps: Vec<Step>,
     last_usage: crate::models::brain::Usage,
     active_step: Option<Step>,
+    live_video_next: Option<Instant>,
 }
 
 impl Owner {
@@ -653,6 +654,7 @@ impl Owner {
             muted: false,
             authority,
             voice_grant: None,
+            live_video_next: None,
             memory_reload_task: None,
 
             local_locale: crate::i18n::Locale::default(),
@@ -758,6 +760,29 @@ impl Owner {
             let listening = self.speech.is_some();
             let entry_due = self.pending.as_ref().and_then(|p| p.entry_due);
             let entry_watch = self.pending.as_mut().and_then(|p| p.entry_watch.as_mut());
+            let live_video_exchange = (self.models.capabilities.brain_video
+                && self.authority.is_active()
+                && matches!(self.status.state, Running | Listening)
+                && self.job.is_none()
+                && self.input_use == InputUse::Free
+                && !has_pending
+                && !self.protected_input
+                && self.desktop.capabilities().capture)
+                .then(|| {
+                    self.dialogue
+                        .as_ref()
+                        .filter(|b| !b.dormant && b.connected())
+                        .map(|b| b.exchange)
+                })
+                .flatten();
+            let live_video_due = live_video_exchange.map(|_| {
+                *self
+                    .live_video_next
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(1))
+            });
+            if live_video_exchange.is_none() {
+                self.live_video_next = None;
+            }
             tokio::select! {
                 biased;
                 // Emergency cues stay live even when a job suspends speech forwarding.
@@ -912,6 +937,12 @@ impl Owner {
                 }
                 _ = async { tokio::time::sleep_until(entry_due.unwrap()).await }, if can_request && entry_due.is_some() => {
                     self.probe_idle_entry();
+                }
+                _ = async { tokio::time::sleep_until(live_video_due.unwrap()).await }, if live_video_due.is_some() => {
+                    self.live_video_next = Some(Instant::now() + Duration::from_secs(1));
+                    if let Some(exchange) = live_video_exchange {
+                        self.request_demanded_frame(exchange);
+                    }
                 }
                 control = controls.recv() => match control {
                     Some(control) => self.control(control, &mut inputs).await,
@@ -1840,8 +1871,9 @@ impl Owner {
             }
             Completion::FrameDemanded(exchange, Ok(frame)) => {
                 let revision = self.status.scene_revision;
+                self.live_video_next = Some(Instant::now() + Duration::from_secs(1));
                 if self.authority.is_active()
-                    && self.status.state == Running
+                    && matches!(self.status.state, Running | Listening)
                     && self.pending.is_none()
                     && !self.protected_input
                     && !blocked(self.status.state)
@@ -1943,7 +1975,7 @@ impl Owner {
     fn request_demanded_frame(&mut self, exchange: ExchangeRef) {
         if self.job.is_some()
             || !self.authority.is_active()
-            || self.status.state != Running
+            || !matches!(self.status.state, Running | Listening)
             || self.input_use != InputUse::Free
             || self.pending.is_some()
             || self.protected_input

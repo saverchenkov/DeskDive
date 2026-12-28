@@ -40,10 +40,13 @@ pub(in crate::models) fn endpoint(base: &str) -> Result<Url, ModelError> {
 
 pub(in crate::models) fn route(profile: &ProfileConfig) -> Result<(Url, &str), ModelError> {
     let model = profile.model.as_deref().unwrap_or("gemini-4-live");
-    Ok((
-        endpoint(profile.endpoint_url()?)?,
-        model.strip_prefix("models/").unwrap_or(model),
-    ))
+    let bare = model.strip_prefix("models/").unwrap_or(model);
+    let url = if super::gemini_duplex::is_interactions_model(bare) {
+        super::gemini_duplex::endpoint(profile.endpoint_url()?)?
+    } else {
+        endpoint(profile.endpoint_url()?)?
+    };
+    Ok((url, bare))
 }
 
 #[derive(Clone)]
@@ -113,6 +116,10 @@ impl Live {
     ) -> Result<Self, ModelError> {
         let (url, model) = route(profile)?;
         let transport = Transport::new(url.as_str(), key, "x-goog-api-key")?;
+        if super::gemini_duplex::is_interactions_model(model) {
+            let wire = super::gemini_duplex::GeminiDuplex::new(model, profile);
+            return Ok(Self::with_wire(transport, wire, motor, false, profile));
+        }
         let wire = GeminiLive {
             model: format!("models/{model}"),
             stable_prefix: profile
