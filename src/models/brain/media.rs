@@ -328,7 +328,7 @@ mod tests {
             .encode_image(&rgb)
             .unwrap();
         assert!(reference.len() <= REALTIME_JPEG_LIMIT);
-        let actual = encode(frame, (512, 512), REALTIME_JPEG_LIMIT, None)
+        let actual = encode(frame, (512, 512), REALTIME_JPEG_LIMIT, None, false)
             .await
             .unwrap();
         assert!(STANDARD.decode(actual).unwrap() == reference);
