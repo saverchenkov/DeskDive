@@ -685,53 +685,44 @@ impl InteractiveWire for GeminiDuplex {
                 .into()
             }
             Outbound::Answers { items, .. } => {
-                let last_idx = items.len().saturating_sub(1);
-                let frames = items
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, answer)| {
-                        let is_error = answer.output.get("error").is_some_and(|e| !e.is_null());
-                        let result_summary =
-                            compact_json_for_log(&answer.output, LOG_JSON_MAX_BYTES);
-                        // gemini-live-1 does not ingest mid-turn input.video.append frames
-                        // while a function_call loop is open; embed the latest post-action
-                        // JPEG inside function_result.result.items so it sees every change.
-                        let attach_image =
-                            !self.is_duplex && idx == last_idx && self.latest_frame_b64.is_some();
-                        tracing::info!(
-                            target: "deskdive::models::duplex",
-                            call_id = answer.id,
-                            tool = answer.name,
-                            is_error,
-                            with_image = attach_image,
-                            result = %result_summary,
-                            "TOOL_RESULT"
-                        );
-                        let result_payload = if attach_image {
-                            let output_text = serde_json::to_string(&answer.output)
-                                .unwrap_or_else(|_| "{}".into());
-                            json!({
-                                "items": [
-                                    {"type": "text", "text": output_text},
-                                    {
-                                        "type": "image",
-                                        "mime_type": "image/jpeg",
-                                        "data": self.latest_frame_b64.as_deref().unwrap_or_default()
-                                    }
-                                ]
-                            })
-                        } else {
-                            answer.output
-                        };
-                        json!({
-                            "event_type": "function_result",
-                            "call_id": answer.id,
-                            "name": answer.name,
-                            "is_error": is_error,
-                            "result": result_payload
-                        })
-                    })
-                    .collect();
+                let mut frames = Vec::with_capacity(items.len() + 1);
+                // On gemini-live-1, mid-turn `input.video.append` is not ingested until the
+                // turn ends, while embedding large images inside `function_result.result.items`
+                // causes model hallucination loops. Sending a discrete `input` image event
+                // right before the plain JSON `function_result` gives instant, stable vision.
+                let attach_image = !self.is_duplex && !items.is_empty() && self.latest_frame_b64.is_some();
+                if attach_image
+                    && let Some(frame) = &self.latest_frame_b64
+                {
+                    frames.push(json!({
+                        "event_type": "input",
+                        "content": [{
+                            "type": "image",
+                            "mime_type": "image/jpeg",
+                            "data": frame
+                        }]
+                    }));
+                }
+                for answer in items {
+                    let is_error = answer.output.get("error").is_some_and(|e| !e.is_null());
+                    let result_summary = compact_json_for_log(&answer.output, LOG_JSON_MAX_BYTES);
+                    tracing::info!(
+                        target: "deskdive::models::duplex",
+                        call_id = answer.id,
+                        tool = answer.name,
+                        is_error,
+                        with_image = attach_image,
+                        result = %result_summary,
+                        "TOOL_RESULT"
+                    );
+                    frames.push(json!({
+                        "event_type": "function_result",
+                        "call_id": answer.id,
+                        "name": answer.name,
+                        "is_error": is_error,
+                        "result": answer.output
+                    }));
+                }
                 Frames {
                     now: frames,
                     after_screen: None,
@@ -862,16 +853,19 @@ impl InteractiveWire for GeminiDuplex {
                                 "INSPECT_DIRECT_FRAME"
                             );
                             events.push(Event::DirectReply(json!({
+                                "event_type": "input",
+                                "content": [{
+                                    "type": "image",
+                                    "mime_type": "image/jpeg",
+                                    "data": frame
+                                }]
+                            })));
+                            events.push(Event::DirectReply(json!({
                                 "event_type": "function_result",
                                 "call_id": id,
                                 "name": "inspect",
                                 "is_error": false,
-                                "result": {
-                                    "items": [
-                                        {"type": "text", "text": "{\"status\":\"ok\",\"note\":\"Current desktop screenshot attached.\"}"},
-                                        {"type": "image", "mime_type": "image/jpeg", "data": frame}
-                                    ]
-                                }
+                                "result": {"status": "ok", "note": "Fresh desktop screenshot sent."}
                             })));
                             return Ok(events);
                         }
@@ -1378,7 +1372,7 @@ mod tests {
         assert_eq!(txt[0]["content"][0]["data"], "JPEG_B64_FRAME");
         assert_eq!(txt[0]["content"][1]["text"], "Continue playing");
 
-        // Tool results embed the fresh post-action frame inside result.items.
+        // Tool results emit a discrete `input` image right before the plain `function_result`.
         let ans = live1
             .encode(Outbound::Answers {
                 items: vec![Answer {
@@ -1390,12 +1384,14 @@ mod tests {
                 complete: true,
             })
             .now;
-        assert_eq!(ans[0]["event_type"], "function_result");
-        assert_eq!(ans[0]["result"]["items"][0]["type"], "text");
-        assert_eq!(ans[0]["result"]["items"][1]["type"], "image");
-        assert_eq!(ans[0]["result"]["items"][1]["data"], "JPEG_B64_FRAME");
+        assert_eq!(ans.len(), 2);
+        assert_eq!(ans[0]["event_type"], "input");
+        assert_eq!(ans[0]["content"][0]["type"], "image");
+        assert_eq!(ans[0]["content"][0]["data"], "JPEG_B64_FRAME");
+        assert_eq!(ans[1]["event_type"], "function_result");
+        assert_eq!(ans[1]["result"]["status"], "verified");
 
-        // inspect is short-circuited locally with the latest frame (0 ms, no grounding).
+        // inspect is short-circuited locally with an `input` image + plain `function_result`.
         let inspect_evs = live1
             .decode(
                 json!({
@@ -1407,12 +1403,17 @@ mod tests {
                 &not_stale,
             )
             .unwrap();
+        assert_eq!(inspect_evs.len(), 2);
         assert!(matches!(
             &inspect_evs[0],
             Event::DirectReply(v)
-                if v["name"] == "inspect"
-                    && v["result"]["items"][1]["type"] == "image"
-                    && v["result"]["items"][1]["data"] == "JPEG_B64_FRAME"
+                if v["event_type"] == "input"
+                    && v["content"][0]["type"] == "image"
+                    && v["content"][0]["data"] == "JPEG_B64_FRAME"
+        ));
+        assert!(matches!(
+            &inspect_evs[1],
+            Event::DirectReply(v) if v["event_type"] == "function_result" && v["name"] == "inspect"
         ));
     }
 }
