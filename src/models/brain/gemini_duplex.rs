@@ -35,7 +35,137 @@ const SILENCE_TAIL_FRAMES: u8 = 6;
 /// 256-byte per-field / 352-byte per-event inline budget.
 const LOG_TEXT_CHUNK_BYTES: usize = 220;
 const LOG_JSON_MAX_BYTES: usize = 200;
-const DUPLEX_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, drag_path, move, scroll, key, text, semantic_action, arrow, circle, label, annotate). Never say you cannot control the mouse or interact with apps or games; act directly using normalized [0,1] coordinates from the live 1 FPS screen feed. A red bullseye ring in the live video marks your exact current mouse cursor position — after any click or drag, check where the red ring landed and adjust your coordinates precisely if you missed a button. For curved or multi-segment drags around obstacles without releasing the mouse button, use drag_path with 3 to 16 waypoints. For holding a key or mouse button down (such as driving or charging), pass hold_ms on key or click. Your messages are shown silently as a brief on-screen overlay caption (never read aloud), so keep replies short, direct, and under 1-2 sentences, and use arrow/circle/label/annotate when pointing out UI elements.";
+const DUPLEX_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, drag_path, move, scroll, key, text, semantic_action, arrow, circle, label, annotate). Never say you cannot control the mouse or interact with apps or games; act directly using normalized [0,1] coordinates from the live 1 FPS screen feed. A red bullseye ring in the live video marks your exact current mouse cursor position — after any click or drag, check where the red ring landed and adjust your coordinates precisely if you missed a button. For curved or multi-segment drags around obstacles without releasing the mouse button, use drag_path with 3 to 16 waypoints. For holding a key or mouse button down (such as driving or charging), pass hold_ms on key or click. BE ULTRA-QUIET AND ACTION-FIRST: act silently via tool calls without narrating routine steps, thinking, aiming, or waiting. Never emit filler like 'I'm looking', 'I'm waiting', or 'Trying again'. Only speak a brief 3-10 word message when a task finishes, is blocked, or needs user input (your messages are shown silently on screen, never read aloud).";
+
+fn format_point_pct(val: &Value) -> Option<String> {
+    let pt = val.get("point").unwrap_or(val);
+    let x = pt.get("x")?.as_f64()?;
+    let y = pt.get("y")?.as_f64()?;
+    Some(format!("{:.0}%, {:.0}%", x * 100.0, y * 100.0))
+}
+
+fn describe_tool_action(name: &str, args: &Value) -> String {
+    match name {
+        "click" => {
+            let loc = args
+                .get("target")
+                .and_then(format_point_pct)
+                .unwrap_or_else(|| "target".into());
+            let btn = match args.get("button").and_then(Value::as_str) {
+                Some("right") => "Right-click",
+                Some("middle") => "Middle-click",
+                _ => match args.get("count").and_then(Value::as_u64) {
+                    Some(2) => "Double-click",
+                    _ => "Click",
+                },
+            };
+            if let Some(ms) = args.get("hold_ms").and_then(Value::as_u64) {
+                format!("Hold {btn} ({loc}) · {ms}ms")
+            } else {
+                format!("{btn} ({loc})")
+            }
+        }
+        "drag" => {
+            let from = args
+                .get("from")
+                .and_then(format_point_pct)
+                .unwrap_or_else(|| "?".into());
+            let to = args
+                .get("to")
+                .and_then(format_point_pct)
+                .unwrap_or_else(|| "?".into());
+            format!("Drag ({from}) → ({to})")
+        }
+        "drag_path" => {
+            let pts = args.get("points").and_then(Value::as_array);
+            let n = pts.map_or(0, Vec::len);
+            let span = pts
+                .and_then(|p| {
+                    let a = p.first().and_then(format_point_pct)?;
+                    let b = p.last().and_then(format_point_pct)?;
+                    Some(format!(" ({a} → {b})"))
+                })
+                .unwrap_or_default();
+            let dur = args
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .map(|ms| format!(" · {:.1}s", ms as f64 / 1000.0))
+                .unwrap_or_default();
+            format!("Drag path · {n} pts{span}{dur}")
+        }
+        "move" => {
+            let loc = args
+                .get("target")
+                .and_then(format_point_pct)
+                .unwrap_or_else(|| "target".into());
+            format!("Move ({loc})")
+        }
+        "scroll" => {
+            let delta = args.get("delta").and_then(Value::as_i64).unwrap_or(0);
+            let dir = if delta < 0 { "down" } else { "up" };
+            format!("Scroll {dir} · {} ticks", delta.unsigned_abs())
+        }
+        "key" => {
+            let chord = args
+                .get("chord")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("+")
+                })
+                .unwrap_or_else(|| "key".into());
+            if let Some(ms) = args.get("hold_ms").and_then(Value::as_u64) {
+                format!("Hold key {chord} · {ms}ms")
+            } else {
+                format!("Key {chord}")
+            }
+        }
+        "text" => {
+            let raw = args.get("text").and_then(Value::as_str).unwrap_or("");
+            let preview: String = raw.chars().take(28).collect();
+            if raw.chars().count() > 28 {
+                format!("Type \"{preview}…\"")
+            } else {
+                format!("Type \"{preview}\"")
+            }
+        }
+        "wait" => {
+            let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(0);
+            if ms >= 1000 {
+                format!("Wait {:.1}s", ms as f64 / 1000.0)
+            } else {
+                format!("Wait {ms}ms")
+            }
+        }
+        "inspect" => "Inspect screen".into(),
+        "semantic_action" => {
+            let intent = args
+                .get("intent")
+                .and_then(Value::as_str)
+                .unwrap_or("action");
+            let target = args.get("target").and_then(Value::as_str).unwrap_or("");
+            let short_target: String = target
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_start_matches("www.")
+                .chars()
+                .take(36)
+                .collect();
+            match intent {
+                "open_url" => format!("Open {short_target}"),
+                "launch_app" => format!("Launch {short_target}"),
+                "focus_window" => format!("Focus {short_target}"),
+                "clipboard_paste" => "Paste text".into(),
+                _ => format!("{intent} {short_target}"),
+            }
+        }
+        "arrow" | "circle" | "box" | "label" | "annotate" => "Annotate screen".into(),
+        "clear" => "Clear annotations".into(),
+        other => format!("Action: {other}"),
+    }
+}
 
 fn compact_json_for_log(value: &Value, max_bytes: usize) -> String {
     let raw = serde_json::to_string(value).unwrap_or_else(|_| "{}".into());
@@ -572,6 +702,9 @@ impl InteractiveWire for GeminiDuplex {
                             .cloned()
                             .unwrap_or_else(|| json!({}));
                         let args_summary = compact_json_for_log(&args, LOG_JSON_MAX_BYTES);
+                        crate::overlay::caption_hud::show_action(&describe_tool_action(
+                            name, &args,
+                        ));
                         tracing::info!(
                             target: "deskdive::models::duplex",
                             call_id = id,

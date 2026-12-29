@@ -1,35 +1,56 @@
-//! Skydive-style floating on-screen caption overlay for silent assistant replies.
+//! Skydive-style floating on-screen caption & live action overlay.
 //!
-//! Displays the model's live response as a sleek, click-through emerald pill
-//! centered beneath the top DeskDive bar so the user can read updates visually
-//! without spoken voice output. Auto-hides after `CAPTION_TTL` of inactivity.
+//! Displays two distinct, click-through visual states centered beneath the top
+//! DeskDive bar:
+//! - **Message** (Skydive emerald pill): concise message when the model speaks to you.
+//! - **Action** (obsidian glass pill with emerald indicator): the live desktop
+//!   action currently being executed (`Click (64%, 78%)`, `Drag path · 6 pts`, etc.).
 //!
-//! On Windows, the layered window uses `WDA_EXCLUDEFROMCAPTURE` (never appears
-//! in model screenshots), `WS_EX_NOACTIVATE` (never steals focus), and
-//! `WS_EX_TRANSPARENT` (100% click-through so games and apps remain unobstructed).
+//! Auto-hides cleanly after a short TTL so the screen stays uncluttered.
+//! On Windows, uses `WDA_EXCLUDEFROMCAPTURE`, `WS_EX_NOACTIVATE`, and
+//! `WS_EX_TRANSPARENT` (100% click-through and invisible to model captures).
 
 use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
-use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
+use cosmic_text::{
+    Align, Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping,
+    SwashCache, Weight, Wrap,
+};
 use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
-const CAPTION_TTL: Duration = Duration::from_secs(8);
+const MESSAGE_TTL: Duration = Duration::from_millis(4_500);
+const ACTION_TTL: Duration = Duration::from_millis(3_500);
 const MAX_LINES: usize = 3;
 
-// Skydive-inspired high-legibility emerald pill palette.
-const PILL_FILL: Color = Color::rgba(36, 206, 94, 246);
-const PILL_BORDER: Color = Color::rgba(6, 46, 22, 92);
-const PILL_SHEEN: Color = Color::rgba(255, 255, 255, 64);
+// Skydive emerald message pill palette.
+const MSG_FILL: Color = Color::rgba(36, 206, 94, 246);
+const MSG_BORDER: Color = Color::rgba(6, 46, 22, 92);
+const MSG_SHEEN: Color = Color::rgba(255, 255, 255, 64);
+const MSG_INK: Color = Color::rgb(9, 20, 12);
+
+// Sleek obsidian glass live-action pill palette.
+const ACT_FILL: Color = Color::rgba(19, 21, 26, 242);
+const ACT_BORDER: Color = Color::rgba(52, 211, 153, 128);
+const ACT_SHEEN: Color = Color::rgba(255, 255, 255, 26);
+const ACT_INK: Color = Color::rgb(244, 245, 247);
+
 const DOT_FILL: Color = Color::rgba(34, 197, 94, 250);
 const DOT_HALO: Color = Color::rgba(34, 197, 94, 72);
-const TEXT_INK: Color = Color::rgb(9, 20, 12);
-const SHADOW_COLOR: Color = Color::rgba(0, 0, 0, 48);
+const SHADOW_COLOR: Color = Color::rgba(0, 0, 0, 52);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CaptionKind {
+    #[default]
+    Message,
+    Action,
+}
 
 #[derive(Clone, Debug, Default)]
 struct CaptionState {
+    kind: CaptionKind,
     text: String,
     updated_at: Option<Instant>,
     visible: bool,
@@ -62,12 +83,22 @@ fn host() -> &'static CaptionHost {
 
 /// Update the floating Skydive-style caption pill with the latest assistant message.
 pub fn show(text: &str) {
+    publish(CaptionKind::Message, text);
+}
+
+/// Update the floating overlay pill with the current live desktop action.
+pub fn show_action(label: &str) {
+    publish(CaptionKind::Action, label);
+}
+
+fn publish(kind: CaptionKind, text: &str) {
     let cleaned = normalize_caption(text);
     if cleaned.is_empty() {
         return;
     }
     let h = host();
     if let Ok(mut guard) = h.state.lock() {
+        guard.kind = kind;
         guard.text = cleaned;
         guard.updated_at = Some(Instant::now());
         guard.visible = true;
@@ -95,7 +126,7 @@ pub fn clear() {
 }
 
 fn normalize_caption(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(320));
+    let mut out = String::with_capacity(raw.len().min(280));
     let mut space = false;
     for ch in raw.chars() {
         if ch.is_control() || ch.is_whitespace() {
@@ -108,7 +139,7 @@ fn normalize_caption(raw: &str) -> String {
                 space = false;
             }
             out.push(ch);
-            if out.len() >= 280 {
+            if out.len() >= 240 {
                 out.push('…');
                 break;
             }
@@ -120,6 +151,7 @@ fn normalize_caption(raw: &str) -> String {
 pub(crate) fn render_caption_pixmap(
     fonts: &mut FontSystem,
     cache: &mut SwashCache,
+    kind: CaptionKind,
     text: &str,
     scale: f32,
 ) -> Option<Pixmap> {
@@ -130,35 +162,35 @@ pub(crate) fn render_caption_pixmap(
     let s = scale.clamp(0.75, 3.0);
     let px = |v: f32| (v * s).round().max(1.0) as u32;
 
-    let max_pill_w = px(620.0);
-    let min_pill_w = px(200.0);
-    let pad_x = px(20.0);
-    let pad_y = px(13.0);
+    let is_action = kind == CaptionKind::Action;
+    let max_pill_w = px(if is_action { 540.0 } else { 620.0 });
+    let min_pill_w = px(if is_action { 160.0 } else { 200.0 });
+    let pad_x = px(if is_action { 18.0 } else { 20.0 });
+    let pad_y = px(if is_action { 10.0 } else { 13.0 });
     let shadow_pad = px(8.0);
-    let dot_gap = px(12.0);
-    let dot_d = px(16.0);
-    let font_size = 15.5 * s;
-    let line_height = 21.5 * s;
+    let dot_gap = px(10.0);
+    let dot_d = px(15.0);
+    let font_size = (if is_action { 14.0 } else { 15.5 }) * s;
+    let line_height = (if is_action { 19.0 } else { 21.5 }) * s;
+    let max_lines = if is_action { 1 } else { MAX_LINES };
 
     let max_text_w = max_pill_w.saturating_sub(pad_x * 2) as f32;
     let mut buffer = Buffer::new_empty(Metrics::new(font_size, line_height));
-    buffer.set_size(Some(max_text_w), Some(line_height * MAX_LINES as f32 + 1.0));
+    buffer.set_size(Some(max_text_w), Some(line_height * max_lines as f32 + 1.0));
     buffer.set_wrap(Wrap::WordOrGlyph);
-    buffer.set_ellipsize(cosmic_text::Ellipsize::End(
-        cosmic_text::EllipsizeHeightLimit::Lines(MAX_LINES),
-    ));
+    buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(max_lines)));
     buffer.set_text(
         text,
         &Attrs::new().weight(Weight::MEDIUM),
         Shaping::Advanced,
-        Some(cosmic_text::Align::Left),
+        Some(Align::Left),
     );
     buffer.shape_until_scroll(fonts, false);
 
     let mut line_count = 0usize;
     let mut widest = 0.0f32;
     for run in buffer.layout_runs() {
-        if line_count >= MAX_LINES {
+        if line_count >= max_lines {
             break;
         }
         widest = widest.max(run.line_w);
@@ -180,6 +212,12 @@ pub(crate) fn render_caption_pixmap(
     let mut pixmap = Pixmap::new(total_w, total_h)?;
     let pill_x = shadow_pad as f32;
     let pill_y = shadow_pad as f32;
+
+    let (fill, border, sheen, ink) = if is_action {
+        (ACT_FILL, ACT_BORDER, ACT_SHEEN, ACT_INK)
+    } else {
+        (MSG_FILL, MSG_BORDER, MSG_SHEEN, MSG_INK)
+    };
 
     // Soft drop shadow beneath the pill.
     if let Some(shadow) = rounded_rect(
@@ -206,10 +244,10 @@ pub(crate) fn render_caption_pixmap(
         );
     }
 
-    // Main emerald pill body.
+    // Main pill body.
     if let Some(body) = rounded_rect(pill_x, pill_y, pill_w as f32, pill_h as f32, radius) {
         let mut paint = Paint::default();
-        paint.set_color_rgba8(PILL_FILL.r(), PILL_FILL.g(), PILL_FILL.b(), PILL_FILL.a());
+        paint.set_color_rgba8(fill.r(), fill.g(), fill.b(), fill.a());
         paint.anti_alias = true;
         pixmap.fill_path(
             &body,
@@ -220,7 +258,7 @@ pub(crate) fn render_caption_pixmap(
         );
 
         // Crisp subtle top inner sheen.
-        if let Some(sheen) = rounded_rect(
+        if let Some(inner) = rounded_rect(
             pill_x + 1.0 * s,
             pill_y + 1.0 * s,
             (pill_w as f32 - 2.0 * s).max(1.0),
@@ -228,31 +266,21 @@ pub(crate) fn render_caption_pixmap(
             (radius - 1.0 * s).max(1.0),
         ) {
             let mut stroke_paint = Paint::default();
-            stroke_paint.set_color_rgba8(
-                PILL_SHEEN.r(),
-                PILL_SHEEN.g(),
-                PILL_SHEEN.b(),
-                PILL_SHEEN.a(),
-            );
+            stroke_paint.set_color_rgba8(sheen.r(), sheen.g(), sheen.b(), sheen.a());
             stroke_paint.anti_alias = true;
             let stroke = Stroke {
                 width: 1.0 * s,
                 ..Default::default()
             };
-            pixmap.stroke_path(&sheen, &stroke_paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(&inner, &stroke_paint, &stroke, Transform::identity(), None);
         }
 
-        // Subtle outer border for contrast against bright backgrounds.
+        // Outer border.
         let mut border_paint = Paint::default();
-        border_paint.set_color_rgba8(
-            PILL_BORDER.r(),
-            PILL_BORDER.g(),
-            PILL_BORDER.b(),
-            PILL_BORDER.a(),
-        );
+        border_paint.set_color_rgba8(border.r(), border.g(), border.b(), border.a());
         border_paint.anti_alias = true;
         let border_stroke = Stroke {
-            width: 1.0 * s,
+            width: 1.15 * s,
             ..Default::default()
         };
         pixmap.stroke_path(
@@ -264,7 +292,7 @@ pub(crate) fn render_caption_pixmap(
         );
     }
 
-    // Skydive-style emerald status dot to the right of the pill.
+    // Live emerald indicator dot to the right of the pill.
     let dot_cx = pill_x + pill_w as f32 + dot_gap as f32 + dot_d as f32 * 0.5;
     let dot_cy = pill_y + pill_h as f32 * 0.5;
     if let Some(halo) = PathBuilder::from_circle(dot_cx, dot_cy, dot_d as f32 * 0.5) {
@@ -286,7 +314,7 @@ pub(crate) fn render_caption_pixmap(
         pixmap.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
     }
 
-    // Render wrapped caption lines inside the pill.
+    // Render caption lines inside the pill.
     let text_x = (pill_x + pad_x as f32).round() as i32;
     let text_y = (pill_y + pad_y as f32).round() as i32;
     let max_y = (pill_y + (pill_h - pad_y) as f32).round() as i32;
@@ -298,7 +326,8 @@ pub(crate) fn render_caption_pixmap(
         text_x,
         text_y,
         max_y,
-        TEXT_INK,
+        max_lines,
+        ink,
     );
 
     Some(pixmap)
@@ -330,6 +359,7 @@ fn draw_buffer(
     origin_x: i32,
     origin_y: i32,
     clip_bottom: i32,
+    max_lines: usize,
     color: Color,
 ) {
     let width = pixmap.width() as i32;
@@ -338,7 +368,7 @@ fn draw_buffer(
     let (cr, cg, cb, ca) = (color.r(), color.g(), color.b(), color.a());
 
     for (idx, run) in buffer.layout_runs().enumerate() {
-        if idx >= MAX_LINES {
+        if idx >= max_lines {
             break;
         }
         for glyph in run.glyphs.iter() {
@@ -591,7 +621,7 @@ mod win32_host {
         };
         hwnd_slot.store(hwnd as isize, Ordering::Release);
         unsafe {
-            SetTimer(hwnd, TIMER_ID, 500, None);
+            SetTimer(hwnd, TIMER_ID, 400, None);
         }
         let _ = ready.send(Ok(()));
 
@@ -599,7 +629,7 @@ mod win32_host {
         let mut cache = SwashCache::new();
         let mut dib: Option<Dib> = None;
         let mut shown = false;
-        let mut last_rendered = String::new();
+        let mut last_rendered: Option<(CaptionKind, String)> = None;
         let mut msg = MSG::default();
 
         while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
@@ -612,25 +642,32 @@ mod win32_host {
                 continue;
             }
             let snapshot = state.lock().map(|g| g.clone()).unwrap_or_default();
-            let expired = snapshot
-                .updated_at
-                .is_none_or(|t| t.elapsed() >= CAPTION_TTL);
+            let ttl = match snapshot.kind {
+                CaptionKind::Message => MESSAGE_TTL,
+                CaptionKind::Action => ACTION_TTL,
+            };
+            let expired = snapshot.updated_at.is_none_or(|t| t.elapsed() >= ttl);
             if !snapshot.visible || snapshot.text.is_empty() || expired {
                 if shown {
                     unsafe {
                         ShowWindow(hwnd, SW_HIDE);
                     }
                     shown = false;
-                    last_rendered.clear();
+                    last_rendered = None;
                 }
                 continue;
             }
-            if shown && snapshot.text == last_rendered {
+            if shown
+                && last_rendered
+                    .as_ref()
+                    .is_some_and(|(k, t)| *k == snapshot.kind && *t == snapshot.text)
+            {
                 continue;
             }
             let dpi = unsafe { GetDpiForWindow(hwnd) };
             let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-            let Some(pixmap) = render_caption_pixmap(&mut fonts, &mut cache, &snapshot.text, scale)
+            let Some(pixmap) =
+                render_caption_pixmap(&mut fonts, &mut cache, snapshot.kind, &snapshot.text, scale)
             else {
                 continue;
             };
@@ -644,7 +681,7 @@ mod win32_host {
                 }
                 shown = true;
             }
-            last_rendered = snapshot.text;
+            last_rendered = Some((snapshot.kind, snapshot.text));
         }
         unsafe {
             KillTimer(hwnd, TIMER_ID);
@@ -658,17 +695,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_skydive_style_caption_pixmap() {
+    fn renders_skydive_style_caption_and_action_pixmaps() {
         let mut fonts = FontSystem::new();
         let mut cache = SwashCache::new();
-        let pixmap = render_caption_pixmap(
+        let msg = render_caption_pixmap(
             &mut fonts,
             &mut cache,
-            "1. Dragging the thief's arm around the wooden post to grab the tent.",
+            CaptionKind::Message,
+            "Level 194 cleared. Ready for the next one?",
             1.25,
         )
-        .expect("caption pixmap");
-        assert!(pixmap.width() > 250);
-        assert!(pixmap.height() > 40);
+        .expect("message pixmap");
+        assert!(msg.width() > 250);
+        assert!(msg.height() > 40);
+
+        let act = render_caption_pixmap(
+            &mut fonts,
+            &mut cache,
+            CaptionKind::Action,
+            "Drag path · 6 pts (62%, 82% → 69%, 55%) · 1.2s",
+            1.25,
+        )
+        .expect("action pixmap");
+        assert!(act.width() > 200);
+        assert!(act.height() > 35);
     }
 }
