@@ -2087,11 +2087,12 @@ impl Owner {
         };
         let live_recent = from_brain
             && self.live_video_next.is_some()
-            && self.dialogue.as_ref().is_some_and(|dialogue| {
-                envelope
-                    .observation_id
-                    .is_some_and(|id| dialogue.frames.accepts_live_id(id, status.scene_revision))
-            });
+            && (!admission::uses_frame_coordinates(update)
+                || self.dialogue.as_ref().is_some_and(|dialogue| {
+                    envelope
+                        .observation_id
+                        .is_some_and(|id| dialogue.frames.accepts_live_id(id, status.scene_revision))
+                }));
         let stale = match envelope.observation_id {
             Some(id) => Some(id) != expected && !cancels_reviewed && !live_recent,
             None => from_brain && admission::uses_frame_coordinates(update),

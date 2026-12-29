@@ -64,6 +64,7 @@ struct LiveEnhancements {
     model_transcript: String,
     active_goal: Option<String>,
     autonomous_nudges: u8,
+    pending_tool_calls: bool,
 }
 
 #[derive(Clone, Default)]
@@ -97,6 +98,7 @@ impl GeminiLive {
         if is_stop_phrase(trimmed) {
             self.live.active_goal = None;
             self.live.autonomous_nudges = 0;
+            self.live.pending_tool_calls = false;
         } else if trimmed.chars().count() >= 4 {
             self.live.active_goal = Some(trimmed.chars().take(200).collect());
             self.live.autonomous_nudges = 0;
@@ -239,6 +241,7 @@ impl InteractiveWire for GeminiLive {
             self.live.model_transcript.clear();
             self.live.active_goal = None;
             self.live.autonomous_nudges = 0;
+            self.live.pending_tool_calls = false;
             let tools_enabled = setup.get("tools").is_some();
             tracing::info!(
                 target: "deskdive::models::duplex",
@@ -273,6 +276,7 @@ impl InteractiveWire for GeminiLive {
         self.flush_model_transcript();
         self.live.active_goal = None;
         self.live.autonomous_nudges = 0;
+        self.live.pending_tool_calls = false;
         crate::overlay::caption_hud::clear();
     }
 
@@ -320,6 +324,7 @@ impl InteractiveWire for GeminiLive {
             }
             Outbound::Commit => json!({"realtimeInput":{"audioStreamEnd":true}}),
             Outbound::Answers { items, .. } => {
+                self.live.pending_tool_calls = false;
                 let last_idx = items.len().saturating_sub(1);
                 let responses: Vec<_> = items
                     .into_iter()
@@ -495,6 +500,7 @@ impl InteractiveWire for GeminiLive {
             events.push(Event::DirectReply(reply));
         }
         if !calls.is_empty() {
+            self.live.pending_tool_calls = true;
             events.push(Event::Calls(calls));
         }
         if let Some(text) = content["inputTranscription"]["text"].as_str() {
@@ -553,6 +559,7 @@ impl InteractiveWire for GeminiLive {
             }
             self.flush_model_transcript();
             if eligible
+                && !self.live.pending_tool_calls
                 && let Some(goal) = self.live.active_goal.clone()
                 && self.live.autonomous_nudges < MAX_AUTONOMOUS_NUDGES
             {
