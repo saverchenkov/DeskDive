@@ -57,6 +57,13 @@ impl ResultMsg {
                     *streak = 0;
                     return Ok(());
                 }
+                Self::Verified(Evidence {
+                    verdict: Verdict::Uncertain { reason },
+                    ..
+                }) if reason == "Verification disabled" => {
+                    *streak = 0;
+                    return Ok(());
+                }
                 _ => dispatched = true,
             }
         }
