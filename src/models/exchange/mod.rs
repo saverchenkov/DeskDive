@@ -337,6 +337,265 @@ pub(super) fn draw_pointing(
     Ok(())
 }
 
+/// Burn a subtle 0.1..0.9 normalized coordinate grid, 4-edge ruler labels,
+/// and a live red cursor bullseye with exact `(x,y)` coordinates onto the
+/// encoded frame sent to the live model (never shown on the user's screen).
+pub(super) fn draw_coordinate_grid(
+    view: &mut image::RgbaImage,
+    cursor: Option<NormPoint>,
+) -> Result<(), ModelError> {
+    let (width, height) = view.dimensions();
+    if width < 64 || height < 64 {
+        if let Some(pt) = cursor {
+            draw_pointing(view, pt)?;
+        }
+        return Ok(());
+    }
+
+    let scale: u32 = if width >= 1100 { 2 } else { 1 };
+
+    // 1. Subtle dual-contrast 0.1..0.9 hairlines (visible over both light and dark UIs).
+    for step in 1..=9 {
+        let frac = f64::from(step) / 10.0;
+        let gx = ((f64::from(width - 1) * frac).round() as u32).min(width - 1);
+        for y in 0..height {
+            blend_pixel(view, gx, y, [255, 255, 255], 70);
+            if gx + 1 < width {
+                blend_pixel(view, gx + 1, y, [0, 0, 0], 54);
+            }
+        }
+        let gy = ((f64::from(height - 1) * frac).round() as u32).min(height - 1);
+        for x in 0..width {
+            blend_pixel(view, x, gy, [255, 255, 255], 70);
+            if gy + 1 < height {
+                blend_pixel(view, x, gy + 1, [0, 0, 0], 54);
+            }
+        }
+    }
+
+    // 2. Short 0.05 half-ticks along all four edges.
+    let tick_len = 6 * scale;
+    for half in 0..10 {
+        let frac = (f64::from(half) + 0.5) / 10.0;
+        let tx = ((f64::from(width - 1) * frac).round() as u32).min(width - 1);
+        for dy in 0..tick_len.min(height) {
+            blend_pixel(view, tx, dy, [255, 240, 120], 170);
+            blend_pixel(view, tx, height - 1 - dy, [255, 240, 120], 170);
+        }
+        let ty = ((f64::from(height - 1) * frac).round() as u32).min(height - 1);
+        for dx in 0..tick_len.min(width) {
+            blend_pixel(view, dx, ty, [255, 240, 120], 170);
+            blend_pixel(view, width - 1 - dx, ty, [255, 240, 120], 170);
+        }
+    }
+
+    // 3. High-contrast ruler labels (0.1..0.9) along top, bottom, left, and right edges.
+    let pad = 3 * scale;
+    let label_w = 3 * (6 * scale) - scale + pad * 2;
+    let label_h = 7 * scale + pad * 2;
+    let edge_margin = 4 * scale;
+    for step in 1..=9 {
+        let frac = f64::from(step) / 10.0;
+        let text = format!("0.{step}");
+        let gx = ((f64::from(width - 1) * frac).round() as u32).min(width - 1);
+        let lx = gx
+            .saturating_sub(label_w / 2)
+            .min(width.saturating_sub(label_w));
+        draw_badge(
+            view,
+            lx,
+            edge_margin,
+            &text,
+            scale,
+            [10, 12, 16],
+            205,
+            [255, 242, 130],
+            None,
+        );
+        draw_badge(
+            view,
+            lx,
+            height.saturating_sub(label_h + edge_margin),
+            &text,
+            scale,
+            [10, 12, 16],
+            205,
+            [255, 242, 130],
+            None,
+        );
+
+        let gy = ((f64::from(height - 1) * frac).round() as u32).min(height - 1);
+        let ly = gy
+            .saturating_sub(label_h / 2)
+            .min(height.saturating_sub(label_h));
+        draw_badge(
+            view,
+            edge_margin,
+            ly,
+            &text,
+            scale,
+            [10, 12, 16],
+            205,
+            [255, 242, 130],
+            None,
+        );
+        draw_badge(
+            view,
+            width.saturating_sub(label_w + edge_margin),
+            ly,
+            &text,
+            scale,
+            [10, 12, 16],
+            205,
+            [255, 242, 130],
+            None,
+        );
+    }
+
+    // 4. Live red cursor bullseye + exact (x,y) coordinate tag right beside it.
+    if let Some(pt) = cursor {
+        draw_pointing(view, pt)?;
+        let (cx, cy) = pt
+            .to_pixel(crate::desktop::Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            })
+            .map_err(|_| invalid_response())?;
+        let tag = format!("{:.2},{:.2}", pt.x.clamp(0.0, 1.0), pt.y.clamp(0.0, 1.0));
+        let tag_w = (tag.len() as u32) * (6 * scale) - scale + pad * 2;
+        let offset = 15 * scale as i32;
+        let tx = if cx + offset + tag_w as i32 + 4 < width as i32 {
+            (cx + offset).max(0) as u32
+        } else {
+            (cx - offset - tag_w as i32).max(0) as u32
+        };
+        let ty = if cy - (label_h as i32) - 4 >= 0 {
+            (cy - (label_h as i32) - 4) as u32
+        } else {
+            ((cy + offset) as u32).min(height.saturating_sub(label_h))
+        };
+        draw_badge(
+            view,
+            tx,
+            ty,
+            &tag,
+            scale,
+            [18, 12, 14],
+            230,
+            [255, 255, 255],
+            Some([255, 57, 56]),
+        );
+    }
+
+    Ok(())
+}
+
+#[inline]
+fn blend_pixel(view: &mut image::RgbaImage, x: u32, y: u32, rgb: [u8; 3], alpha: u8) {
+    if let Some(p) = view.get_pixel_mut_checked(x, y) {
+        let a = u16::from(alpha);
+        let inv = 255u16 - a;
+        p.0[0] = ((u16::from(rgb[0]) * a + u16::from(p.0[0]) * inv) / 255) as u8;
+        p.0[1] = ((u16::from(rgb[1]) * a + u16::from(p.0[1]) * inv) / 255) as u8;
+        p.0[2] = ((u16::from(rgb[2]) * a + u16::from(p.0[2]) * inv) / 255) as u8;
+        p.0[3] = 255;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_badge(
+    view: &mut image::RgbaImage,
+    x: u32,
+    y: u32,
+    text: &str,
+    scale: u32,
+    bg: [u8; 3],
+    bg_alpha: u8,
+    fg: [u8; 3],
+    border: Option<[u8; 3]>,
+) {
+    let pad = 3 * scale;
+    let w = (text.len() as u32) * (6 * scale) - scale + pad * 2;
+    let h = 7 * scale + pad * 2;
+    for dy in 0..h {
+        for dx in 0..w {
+            let is_border = border.is_some()
+                && (dx < scale || dy < scale || dx + scale >= w || dy + scale >= h);
+            if is_border {
+                blend_pixel(view, x + dx, y + dy, border.unwrap(), 240);
+            } else {
+                blend_pixel(view, x + dx, y + dy, bg, bg_alpha);
+            }
+        }
+    }
+    for (idx, ch) in text.chars().enumerate() {
+        let glyph = glyph_5x7(ch);
+        let gx = x + pad + (idx as u32) * (6 * scale);
+        let gy = y + pad;
+        for (row, &bits) in glyph.iter().enumerate() {
+            for col in 0..5u32 {
+                if (bits >> (4 - col)) & 1 != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            blend_pixel(
+                                view,
+                                gx + col * scale + sx,
+                                gy + (row as u32) * scale + sy,
+                                fg,
+                                255,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100,
+        ],
+        ',' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00110, 0b01100,
+        ],
+        _ => [0; 7],
+    }
+}
+
 impl FrameDelivery {
     pub(super) fn inference(
         exchange: ExchangeRef,

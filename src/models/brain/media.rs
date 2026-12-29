@@ -7,7 +7,10 @@ use serde_json::Value;
 use crate::{
     control::ResultMsg,
     desktop::NormPoint,
-    models::{BrainVisual, ModelError, exchange::draw_pointing},
+    models::{
+        BrainVisual, ModelError,
+        exchange::{draw_coordinate_grid, draw_pointing},
+    },
 };
 
 /// HTTP Brain image settings. Aggregate and Realtime set their own limits.
@@ -57,7 +60,7 @@ impl Vision {
 
 /// Encode off the async executor, preserving aspect ratio without upscaling.
 pub async fn jpeg(frame: Arc<RgbaImage>, limit: u32) -> Result<String, ModelError> {
-    encode(frame, (limit, limit), usize::MAX, None).await
+    encode(frame, (limit, limit), usize::MAX, None, false).await
 }
 
 // Each three JPEG bytes occupy four bytes of padded Base64.
@@ -72,7 +75,14 @@ impl BrainVisual<'_> {
         edge: u32,
         point: Option<NormPoint>,
     ) -> Result<String, ModelError> {
-        encode(self.source.frame.clone(), (edge, edge), usize::MAX, point).await
+        encode(
+            self.source.frame.clone(),
+            (edge, edge),
+            usize::MAX,
+            point,
+            false,
+        )
+        .await
     }
 
     pub(in crate::models) async fn realtime_jpeg(
@@ -80,12 +90,22 @@ impl BrainVisual<'_> {
         limit: Option<(u32, u32)>,
         point: Option<NormPoint>,
     ) -> Result<String, ModelError> {
+        self.realtime_jpeg_with_grid(limit, point, false).await
+    }
+
+    pub(in crate::models) async fn realtime_jpeg_with_grid(
+        &self,
+        limit: Option<(u32, u32)>,
+        point: Option<NormPoint>,
+        coordinate_grid: bool,
+    ) -> Result<String, ModelError> {
         let frame = &self.source.frame;
         encode(
             frame.clone(),
             limit.unwrap_or_else(|| frame.dimensions()),
             REALTIME_JPEG_LIMIT,
             point,
+            coordinate_grid,
         )
         .await
     }
@@ -135,6 +155,7 @@ async fn encode(
     limit: (u32, u32),
     max_bytes: usize,
     point: Option<NormPoint>,
+    coordinate_grid: bool,
 ) -> Result<String, ModelError> {
     let (new_w, new_h) = fit_dimensions(frame.width(), frame.height(), limit)?;
     tokio::task::spawn_blocking(move || {
@@ -150,7 +171,9 @@ async fn encode(
         };
         // A normalized cue belongs to the delivered raster. Never decorate
         // the shared capture or clone it at full resolution before shrinking.
-        if let Some(point) = point {
+        if coordinate_grid {
+            draw_coordinate_grid(pixels.to_mut(), point)?;
+        } else if let Some(point) = point {
             draw_pointing(pixels.to_mut(), point)?;
         }
         let mut output = JpegBuffer {
@@ -348,5 +371,27 @@ mod tests {
 
             assert_eq!(actual, expected, "JPEG mismatch for {w}x{h} limit={limit}");
         }
+    }
+
+    #[tokio::test]
+    async fn coordinate_grid_and_cursor_badge_encode_within_realtime_limit() {
+        let img = RgbaImage::from_fn(1920, 810, |x, _| {
+            if x < 960 {
+                image::Rgba([28, 32, 40, 255])
+            } else {
+                image::Rgba([235, 238, 242, 255])
+            }
+        });
+        let b64 = encode(
+            Arc::new(img),
+            (1920, 1920),
+            REALTIME_JPEG_LIMIT,
+            Some(NormPoint { x: 0.71, y: 0.86 }),
+            true,
+        )
+        .await
+        .expect("grid jpeg");
+        assert!(b64.len() <= REALTIME_BASE64_LIMIT);
+        assert!(!b64.is_empty());
     }
 }

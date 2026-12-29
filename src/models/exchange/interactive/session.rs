@@ -495,12 +495,11 @@ impl Session {
                 scene_revision: revision,
             };
             let screen = Screen::new(&visual, self.surface, image_limit);
-            let live_cursor = self
-                .capabilities
-                .native_duplex
+            let duplex_grid = self.capabilities.native_duplex;
+            let live_cursor = duplex_grid
                 .then(|| observation.pointer.map(|p| p.point))
                 .flatten();
-            let cached = (!self.capabilities.native_duplex)
+            let cached = (!duplex_grid)
                 .then(|| {
                     self.baseline
                         .as_ref()
@@ -520,7 +519,7 @@ impl Session {
                             source: &observation,
                             scene_revision: revision,
                         }
-                        .realtime_jpeg(image_limit, live_cursor)
+                        .realtime_jpeg_with_grid(image_limit, live_cursor, duplex_grid)
                         .await
                         .and_then(Baseline::cache_jpeg)
                         .map(|jpeg| (jpeg, None)),
