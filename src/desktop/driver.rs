@@ -987,9 +987,9 @@ impl<D: Driver> Action<'_, D> {
                 self.glide_to(id, target, &monitors).await?;
                 tokio::task::yield_now().await;
                 let (hover, hold) = match self.pacing {
-                    ActionPacing::Calm => (300, 32),
-                    ActionPacing::Standard => (24, 16),
-                    ActionPacing::Fast => (4, 4),
+                    ActionPacing::Calm => (300, 48),
+                    ActionPacing::Standard => (24, 48),
+                    ActionPacing::Fast => (16, 40),
                 };
                 let mut next_press = Instant::now() + Duration::from_millis(hover);
                 for i in 1..=*count {

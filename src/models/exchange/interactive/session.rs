@@ -495,13 +495,22 @@ impl Session {
                 scene_revision: revision,
             };
             let screen = Screen::new(&visual, self.surface, image_limit);
-            let cached = self
-                .baseline
-                .as_ref()
-                .filter(|base| {
-                    self.scene.revision == revision && base.matches(&screen, exchange, offered)
+            let live_cursor = self
+                .capabilities
+                .native_duplex
+                .then(|| observation.pointer.map(|p| p.point))
+                .flatten();
+            let cached = (!self.capabilities.native_duplex)
+                .then(|| {
+                    self.baseline
+                        .as_ref()
+                        .filter(|base| {
+                            self.scene.revision == revision
+                                && base.matches(&screen, exchange, offered)
+                        })
+                        .map(|base| (base.jpeg.clone(), base.delivery.frame))
                 })
-                .map(|base| (base.jpeg.clone(), base.delivery.frame));
+                .flatten();
             let marked = self.marked_source.is_some();
             self.offer_frame(
                 async move {
@@ -511,7 +520,7 @@ impl Session {
                             source: &observation,
                             scene_revision: revision,
                         }
-                        .realtime_jpeg(image_limit, None)
+                        .realtime_jpeg(image_limit, live_cursor)
                         .await
                         .and_then(Baseline::cache_jpeg)
                         .map(|jpeg| (jpeg, None)),
