@@ -35,7 +35,69 @@ const SILENCE_TAIL_FRAMES: u8 = 6;
 /// 256-byte per-field / 352-byte per-event inline budget.
 const LOG_TEXT_CHUNK_BYTES: usize = 220;
 const LOG_JSON_MAX_BYTES: usize = 200;
-const DUPLEX_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, drag_path, move, scroll, key, text, semantic_action, arrow, circle, label, annotate). Never say you cannot control the mouse or interact with apps or games; act directly using normalized [0,1] coordinates from the live 1 FPS screen feed. Every live video frame has a subtle 0.1-0.9 coordinate grid with yellow edge ruler labels (top/bottom = x, left/right = y) and a red bullseye + exact (x,y) coordinate tag at your current cursor — ALWAYS read target coordinates directly off the grid lines and adjust precisely using the cursor's (x,y) tag if a click misses. For curved or multi-segment drags around obstacles without releasing the mouse button, use drag_path with 3 to 16 waypoints. For holding a key or mouse button down (such as driving or charging), pass hold_ms on key or click. BE ULTRA-QUIET AND ACTION-FIRST: act silently via tool calls without narrating routine steps, thinking, aiming, or waiting. Never emit filler like 'I'm looking', 'I'm waiting', or 'Trying again'. Only speak a brief 3-10 word message when a task finishes, is blocked, or needs user input (your messages are shown silently on screen, never read aloud).";
+/// Maximum consecutive self-motivating continuation nudges before yielding.
+const MAX_AUTONOMOUS_NUDGES: u8 = 20;
+const DIRECT_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, drag_path, move, scroll, key, text, semantic_action, arrow, circle, label, annotate). Never say you cannot control the mouse or interact with apps or games; act directly using normalized [0,1] coordinates from the live 1 FPS screen feed. Every live video frame has a subtle 0.1-0.9 coordinate grid with yellow edge ruler labels (top/bottom = x, left/right = y) and a red bullseye + exact (x,y) coordinate tag at your current cursor — ALWAYS read target coordinates directly off the grid lines and adjust precisely using the cursor's (x,y) tag if a click misses. For curved or multi-segment drags around obstacles without releasing the mouse button, use drag_path with 3 to 16 waypoints. For holding a key or mouse button down (such as driving or charging), pass hold_ms on key or click. BE ULTRA-QUIET AND ACTION-FIRST: act silently via tool calls without narrating routine steps, thinking, aiming, or waiting. Never emit filler like 'I'm looking', 'I'm waiting', or 'Trying again'. Only speak a brief 3-10 word message when a task finishes, is blocked, or needs user input (your messages are shown silently on screen, never read aloud).";
+const GROUNDED_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, drag_path, move, scroll, key, text, semantic_action, arrow, circle, label, annotate, task_done). Never say you cannot control the mouse or interact with apps or games. A dedicated precision grounding model locates exact pixels for click, move, scroll, and drag: ALWAYS pass a clear, specific visual description in {\"query\": \"...\"} (e.g. {\"query\": \"pink circular back arrow button\"} or {\"query\": \"circular reset arrow icon at bottom\"}). For curved or multi-segment drags around obstacles without releasing the mouse button, use drag_path with 3 to 16 normalized [0,1] waypoints read off the subtle 0.1-0.9 coordinate grid and yellow edge ruler labels (top/bottom = x, left/right = y; red bullseye + (x,y) tag marks your current cursor). For holding a key or mouse button down, pass hold_ms on key or click. BE ULTRA-QUIET AND ACTION-FIRST: act silently via tool calls without narrating routine steps, thinking, aiming, or waiting. KEEP GOING AUTONOMOUSLY until the user's objective is visually confirmed complete — do not stop after one move to ask for confirmation; only call task_done when finished or genuinely blocked.";
+
+fn task_done_declaration() -> Value {
+    json!({
+        "type": "function",
+        "name": "task_done",
+        "description": "Call this ONLY when the user's requested objective is visually confirmed complete on screen, or when you are genuinely blocked and need user input.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "description": "Concise 3-10 word status summary shown to the user."
+                },
+                "needs_user": {
+                    "type": "boolean",
+                    "description": "Set true only if blocked and requiring user intervention."
+                }
+            },
+            "required": ["summary"]
+        }
+    })
+}
+
+fn is_stop_phrase(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    matches!(
+        lower.trim_end_matches(['.', '!', '?']),
+        "stop"
+            | "cancel"
+            | "pause"
+            | "nevermind"
+            | "never mind"
+            | "done"
+            | "quit"
+            | "hold on"
+            | "wait"
+            | "that's enough"
+            | "stop it"
+            | "stop now"
+    )
+}
+
+fn format_target_label(val: &Value) -> Option<String> {
+    if let Some(q) = val
+        .as_str()
+        .or_else(|| val.get("query").and_then(Value::as_str))
+    {
+        let trimmed = q.trim();
+        if !trimmed.is_empty() {
+            let short: String = trimmed.chars().take(34).collect();
+            return Some(if trimmed.chars().count() > 34 {
+                format!("\"{short}…\"")
+            } else {
+                format!("\"{short}\"")
+            });
+        }
+    }
+    format_point_pct(val).map(|p| format!("({p})"))
+}
 
 fn format_point_pct(val: &Value) -> Option<String> {
     let pt = val.get("point").unwrap_or(val);
@@ -49,7 +111,7 @@ fn describe_tool_action(name: &str, args: &Value) -> String {
         "click" => {
             let loc = args
                 .get("target")
-                .and_then(format_point_pct)
+                .and_then(format_target_label)
                 .unwrap_or_else(|| "target".into());
             let btn = match args.get("button").and_then(Value::as_str) {
                 Some("right") => "Right-click",
@@ -60,21 +122,21 @@ fn describe_tool_action(name: &str, args: &Value) -> String {
                 },
             };
             if let Some(ms) = args.get("hold_ms").and_then(Value::as_u64) {
-                format!("Hold {btn} ({loc}) · {ms}ms")
+                format!("Hold {btn} {loc} · {ms}ms")
             } else {
-                format!("{btn} ({loc})")
+                format!("{btn} {loc}")
             }
         }
         "drag" => {
             let from = args
                 .get("from")
-                .and_then(format_point_pct)
+                .and_then(format_target_label)
                 .unwrap_or_else(|| "?".into());
             let to = args
                 .get("to")
-                .and_then(format_point_pct)
+                .and_then(format_target_label)
                 .unwrap_or_else(|| "?".into());
-            format!("Drag ({from}) → ({to})")
+            format!("Drag {from} → {to}")
         }
         "drag_path" => {
             let pts = args.get("points").and_then(Value::as_array);
@@ -358,6 +420,8 @@ pub(in crate::models) struct GeminiDuplex {
     silent_out_streak: u8,
     spoke_recently: bool,
     video_frames_sent: u64,
+    active_goal: Option<String>,
+    autonomous_nudges: u8,
 }
 
 impl GeminiDuplex {
@@ -375,12 +439,31 @@ impl GeminiDuplex {
             silent_out_streak: 0,
             spoke_recently: false,
             video_frames_sent: 0,
+            active_goal: None,
+            autonomous_nudges: 0,
+        }
+    }
+
+    fn record_user_utterance(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with("[AUTO-CONTINUE") {
+            return;
+        }
+        if is_stop_phrase(trimmed) {
+            self.active_goal = None;
+            self.autonomous_nudges = 0;
+        } else if trimmed.chars().count() >= 4 {
+            self.active_goal = Some(trimmed.chars().take(200).collect());
+            self.autonomous_nudges = 0;
         }
     }
 
     fn flush_transcript(&mut self, id: &str) -> Option<String> {
         let (source, text) = self.transcript_buffers.remove(id)?;
         log_transcript(&source, &text);
+        if source == "user" {
+            self.record_user_utterance(&text);
+        }
         Some(source)
     }
 
@@ -388,6 +471,9 @@ impl GeminiDuplex {
         let entries: Vec<(String, (String, String))> = self.transcript_buffers.drain().collect();
         for (_id, (source, text)) in entries {
             log_transcript(&source, &text);
+            if source == "user" {
+                self.record_user_utterance(&text);
+            }
         }
     }
 
@@ -403,16 +489,34 @@ impl GeminiDuplex {
             "store": false
         });
         let has_tools = tools_list.as_ref().is_some_and(|l| !l.is_empty());
+        let grounded = tools_list.as_ref().is_some_and(|l| {
+            l.iter().any(|t| {
+                t["name"] == "click"
+                    && t["parameters"]["properties"]["target"]["properties"]
+                        .get("query")
+                        .is_some()
+                    && t["parameters"]["properties"]["target"]["properties"]
+                        .get("point")
+                        .is_none()
+            })
+        });
         let mut parts = instruction_parts(prefix, false, base);
         if has_tools {
-            parts.push(DUPLEX_CONTROL_GUIDANCE.into());
+            parts.push(if grounded {
+                GROUNDED_CONTROL_GUIDANCE.into()
+            } else {
+                DIRECT_CONTROL_GUIDANCE.into()
+            });
         }
         let instructions = parts.join("\n\n");
         if !instructions.trim().is_empty() {
             setup["system_instruction"] = json!(instructions);
         }
         if let Some(list) = tools_list.filter(|l| !l.is_empty()) {
-            let mapped = interactions_tools(list);
+            let mut mapped = interactions_tools(list);
+            if !self.is_duplex {
+                mapped.push(task_done_declaration());
+            }
             if !mapped.is_empty() {
                 setup["tools"] = Value::Array(mapped);
             }
@@ -454,6 +558,8 @@ impl InteractiveWire for GeminiDuplex {
             self.silent_out_streak = 0;
             self.spoke_recently = false;
             self.video_frames_sent = 0;
+            self.active_goal = None;
+            self.autonomous_nudges = 0;
             let interaction_id = ack["interaction_id"].as_str().unwrap_or("");
             let tools_enabled = setup.get("tools").is_some();
             tracing::info!(
@@ -503,6 +609,8 @@ impl InteractiveWire for GeminiDuplex {
 
     fn interrupted(&mut self) {
         self.flush_all_transcripts();
+        self.active_goal = None;
+        self.autonomous_nudges = 0;
         crate::overlay::caption_hud::clear();
         self.turn_active = false;
     }
@@ -520,7 +628,10 @@ impl InteractiveWire for GeminiDuplex {
                     }
                     Frames::default()
                 } else {
-                    log_transcript("user", text);
+                    if !text.trim_start().starts_with("[AUTO-CONTINUE") {
+                        log_transcript("user", text);
+                        self.record_user_utterance(text);
+                    }
                     json!({
                         "event_type": "input",
                         "content": [{"type": "text", "text": text}]
@@ -694,13 +805,41 @@ impl InteractiveWire for GeminiDuplex {
                     let name = value["name"].as_str().unwrap_or_default();
                     if !name.is_empty() {
                         self.flush_all_transcripts();
-                        self.turn_active = true;
                         let args = value
                             .get("arguments")
                             .or_else(|| value.get("args"))
                             .filter(|v| !v.is_null())
                             .cloned()
                             .unwrap_or_else(|| json!({}));
+                        if name == "task_done" {
+                            let summary = args
+                                .get("summary")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Task complete.");
+                            let needs_user = args
+                                .get("needs_user")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            self.active_goal = None;
+                            self.autonomous_nudges = 0;
+                            self.turn_active = true;
+                            crate::overlay::caption_hud::show(summary);
+                            tracing::info!(
+                                target: "deskdive::models::duplex",
+                                needs_user,
+                                summary,
+                                "TASK_DONE"
+                            );
+                            events.push(Event::DirectReply(json!({
+                                "event_type": "function_result",
+                                "call_id": id,
+                                "name": "task_done",
+                                "is_error": false,
+                                "result": {"status": "completed"}
+                            })));
+                            return Ok(events);
+                        }
+                        self.turn_active = true;
                         let args_summary = compact_json_for_log(&args, LOG_JSON_MAX_BYTES);
                         crate::overlay::caption_hud::show_action(&describe_tool_action(
                             name, &args,
@@ -775,11 +914,29 @@ impl InteractiveWire for GeminiDuplex {
                     "idle" | "completed" => {
                         self.flush_all_transcripts();
                         if std::mem::take(&mut self.turn_active) {
-                            events.push(Event::Done {
-                                id: None,
-                                usage: Value::Null,
-                                status: Completion::Completed,
-                            });
+                            if !self.is_duplex
+                                && let Some(goal) = self.active_goal.clone()
+                                && self.autonomous_nudges < MAX_AUTONOMOUS_NUDGES
+                            {
+                                self.autonomous_nudges = self.autonomous_nudges.saturating_add(1);
+                                let step = self.autonomous_nudges;
+                                tracing::info!(
+                                    target: "deskdive::models::duplex",
+                                    nudge = step,
+                                    goal = %goal,
+                                    "AUTO_CONTINUE"
+                                );
+                                let prompt = format!(
+                                    "[AUTO-CONTINUE {step}/{MAX_AUTONOMOUS_NUDGES}] Active goal: \"{goal}\". Check the latest live frame. If visually complete or blocked, call task_done now; otherwise immediately execute the next desktop action without waiting or asking."
+                                );
+                                events.push(Event::AutoContinue(prompt));
+                            } else {
+                                events.push(Event::Done {
+                                    id: None,
+                                    usage: Value::Null,
+                                    status: Completion::Completed,
+                                });
+                            }
                         }
                     }
                     // "requires_action" waits for client function_result; keep turn open.
@@ -1047,5 +1204,98 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(&text_evs[0], Event::Text(t) if t == "Dragging around post."));
+    }
+
+    #[test]
+    fn live1_self_motivates_until_task_done() {
+        let mut live1 = GeminiDuplex::new("gemini-live-1", &ProfileConfig::default());
+        let not_stale = |_: Option<&str>| false;
+
+        // Grounded click schema selects GROUNDED_CONTROL_GUIDANCE and injects task_done.
+        let req = live1.request(
+            &EpochSnapshot {
+                execution_mode: crate::control::ExecutionMode::Standard,
+                anchors: Default::default(),
+                summary: String::new(),
+                memory: Default::default(),
+            },
+            Some(vec![json!({
+                "name": "click",
+                "description": "Click",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "object",
+                            "properties": {"query": {"type": "string"}},
+                            "required": ["query"]
+                        }
+                    }
+                }
+            })]),
+            None,
+        );
+        assert!(
+            req["system_instruction"]
+                .as_str()
+                .unwrap()
+                .contains("dedicated precision grounding model")
+        );
+        assert!(
+            req["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "task_done")
+        );
+
+        // User gives a goal.
+        let _ = live1.encode(Outbound::Text("Solve level 194"));
+        assert_eq!(live1.active_goal.as_deref(), Some("Solve level 194"));
+
+        // Model acts once and goes idle without calling task_done -> AutoContinue!
+        let _ = live1
+            .decode(
+                json!({"event_type": "function_call", "call_id": "c1", "name": "click", "arguments": {"target": {"query": "retry"}}}),
+                &not_stale,
+            )
+            .unwrap();
+        let evs = live1
+            .decode(
+                json!({"event_type": "interaction.status_update", "status": "idle"}),
+                &not_stale,
+            )
+            .unwrap();
+        assert!(matches!(&evs[0], Event::AutoContinue(p) if p.contains("Solve level 194")));
+        assert_eq!(live1.autonomous_nudges, 1);
+
+        // Model calls task_done -> clears goal, emits DirectReply, next idle emits Done!
+        let done_evs = live1
+            .decode(
+                json!({
+                    "event_type": "function_call",
+                    "call_id": "c2",
+                    "name": "task_done",
+                    "arguments": {"summary": "Level 194 cleared!"}
+                }),
+                &not_stale,
+            )
+            .unwrap();
+        assert!(matches!(&done_evs[0], Event::DirectReply(v) if v["name"] == "task_done"));
+        assert!(live1.active_goal.is_none());
+
+        let final_evs = live1
+            .decode(
+                json!({"event_type": "interaction.status_update", "status": "idle"}),
+                &not_stale,
+            )
+            .unwrap();
+        assert!(matches!(
+            &final_evs[0],
+            Event::Done {
+                status: Completion::Completed,
+                ..
+            }
+        ));
     }
 }

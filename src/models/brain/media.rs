@@ -184,9 +184,11 @@ async fn encode(
             }),
             limit: max_bytes,
         };
+        let quality = if coordinate_grid { 76 } else { 85 };
         loop {
             output.bytes.clear();
-            match JpegEncoder::new_with_quality(&mut output, 85).encode_image(pixels.as_ref()) {
+            match JpegEncoder::new_with_quality(&mut output, quality).encode_image(pixels.as_ref())
+            {
                 Ok(()) => return Ok(STANDARD.encode(&output.bytes)),
                 Err(ImageError::IoError(error)) if error.kind() == io::ErrorKind::FileTooLarge => {}
                 Err(_) => return Err(ModelError::Protocol("Cannot encode screen capture".into())),

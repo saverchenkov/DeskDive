@@ -45,7 +45,14 @@ impl Http {
         if profile.adapter == "deepseek-chat" {
             deepseek::Mode::new(profile).configure(&mut client.chat_options);
         } else {
-            if transport::disable_thinking(profile) {
+            if let Some(effort) = profile
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                client.chat_options["reasoning_effort"] = json!(effort);
+            } else if transport::disable_thinking(profile) {
                 client.chat_options["chat_template_kwargs"] =
                     json!({"enable_thinking":false, "thinking":false});
             }

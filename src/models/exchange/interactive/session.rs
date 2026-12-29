@@ -105,7 +105,9 @@ impl Session {
     fn uploaded(&mut self) {
         self.usage.record_image();
         self.images += 1;
-        if self.images >= IMAGE_BUDGET {
+        // Live continuous video streams (max_fps set, e.g. Gemini Live 1 FPS)
+        // rely on server go_away and CONTEXT_BUDGET instead of rotating every 128s.
+        if self.capabilities.max_fps.is_none() && self.images >= IMAGE_BUDGET {
             self.request_rotation(EpochRotationReason::ImageBudget);
         }
     }
@@ -495,7 +497,7 @@ impl Session {
                 scene_revision: revision,
             };
             let screen = Screen::new(&visual, self.surface, image_limit);
-            let duplex_grid = self.capabilities.native_duplex;
+            let duplex_grid = self.capabilities.max_fps.is_some();
             let live_cursor = duplex_grid
                 .then(|| observation.pointer.map(|p| p.point))
                 .flatten();
@@ -1167,6 +1169,23 @@ impl Session {
             }
             match event {
                 Event::Rotate => self.request_rotation(EpochRotationReason::ContextBudget),
+                Event::DirectReply(frame) => {
+                    connection.send(ctx, frame).await?;
+                }
+                Event::AutoContinue(prompt) => {
+                    if matches!(destination, Destination::Brain(_))
+                        && self.pending.is_empty()
+                        && self.visual.is_none()
+                        && !self.interrupted
+                        && self.eligible()
+                    {
+                        self.response.disarm();
+                        self.speaking = false;
+                        self.awaiting_turn = true;
+                        self.pending_nudge =
+                            Some((Instant::now() + Duration::from_millis(900), prompt));
+                    }
+                }
                 Event::Usage(report) => self.account(connection, &report),
                 Event::EngineTurn(id) => {
                     if self.capabilities.cumulative_ack && self.eligible() {
@@ -1264,6 +1283,7 @@ impl Session {
                 }
                 Event::SpeechStarted | Event::Interrupted => {}
                 Event::Transcript(text) => {
+                    self.pending_nudge = None;
                     self.revoke();
                     match destination {
                         Destination::Brain(_) => {
@@ -1339,6 +1359,7 @@ impl Session {
                     }
                 }
                 Event::Calls(calls) => {
+                    self.pending_nudge = None;
                     if self
                         .snapshot()
                         .is_some_and(|state| state.deadline.is_none())
@@ -1461,6 +1482,7 @@ impl Session {
         Ok(Some(invalidated))
     }
     fn invalidate(&mut self) {
+        self.pending_nudge = None;
         self.visual = None;
         self.pacer.cancel();
         self.baseline = None;

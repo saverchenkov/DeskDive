@@ -138,6 +138,8 @@ pub(in crate::models) enum Event {
     },
     Usage(Value),
     Rotate,
+    DirectReply(Value),
+    AutoContinue(String),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1326,8 +1328,23 @@ impl Live {
             let watchdog = session.response.wakeup();
             let frame_deadline = session.delivery_deadline();
             let demand = session.demand_at();
+            let nudge_at = session.pending_nudge.as_ref().map(|(at, _)| *at);
             tokio::select! {
                 _ = tokio::time::sleep_until(watchdog.unwrap_or(next_frame)), if watchdog.is_some() => {},
+                _ = tokio::time::sleep_until(nudge_at.unwrap_or(next_frame)),
+                    if nudge_at.is_some()
+                        && open
+                        && session.pending.is_empty()
+                        && session.visual.is_none()
+                        && !session.interrupted => {
+                    if let Some((_, prompt)) = session.pending_nudge.take()
+                        && session.eligible()
+                    {
+                        connection.dispatch(&ctx, Outbound::Text(&prompt)).await?;
+                        session.response.requested();
+                        session.awaiting_turn = true;
+                    }
+                }
                 _ = heartbeat.tick() => transport::ping(&mut connection.socket).await?,
                 _ = tokio::time::sleep_until(frame_deadline.unwrap_or(next_frame)), if frame_deadline.is_some() => {},
                 _ = playback_tick.tick(), if session.owner.is_some() && session.capabilities.cumulative_ack
@@ -1508,6 +1525,7 @@ struct Session {
     response: response::Response,
     retired_responses: VecDeque<String>,
     pending_interrupted: VecDeque<String>,
+    pending_nudge: Option<(Instant, String)>,
     echo: EchoGate,
     speaking: bool,
     transcript: String,

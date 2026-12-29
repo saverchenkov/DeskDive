@@ -245,6 +245,14 @@ pub(super) async fn locate(
         bounds = refined_bounds;
     }
     let value = CachedGrounding { point, bounds };
+    let abs = absolute(point);
+    tracing::info!(
+        target: "deskdive::models::motor",
+        query,
+        x = format_args!("{:.3}", abs.x),
+        y = format_args!("{:.3}", abs.y),
+        "GROUNDED_TARGET"
+    );
     client
         .cache
         .lock()
