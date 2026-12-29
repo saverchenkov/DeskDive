@@ -162,33 +162,61 @@ pub(super) async fn locate(
     if query.is_empty() {
         return Err(ModelError::Config("Empty grounding query".into()));
     }
-    let roi = if let Some(scope) = &scoped {
+    let active_roi = if let Some(scope) = &scoped {
         scope.roi
     } else if let Some(window) = obs.active_window.as_ref().and_then(|w| w.bounds) {
-        let Some(visible) = intersection(window, obs.bounds) else {
-            return Ok(None);
-        };
-        visible
+        intersection(window, obs.bounds).unwrap_or(obs.bounds)
     } else {
         obs.bounds
     };
-    let viewport = crop(obs, roi)?;
-    let key = GroundingCacheKey::for_view(obs, roi, &viewport, query);
+    let mut roi = active_roi;
+    let mut viewport = crop(obs, roi)?;
+    let mut key = GroundingCacheKey::for_view(obs, roi, &viewport, query);
     // Cached points are ROI-relative. Bounds already use signed desktop coordinates.
-    let absolute = |point| project(point, roi, obs.bounds);
     let observation_id = obs.observation_id;
-    let target = |CachedGrounding { point, bounds }| MotorEvent::Target {
+    let make_target = |roi: Rect, CachedGrounding { point, bounds }| MotorEvent::Target {
         observation_id,
-        point: absolute(point),
+        point: project(point, roi, obs.bounds),
         bounds,
     };
     if let Some(hit) = client.cache.lock().unwrap().lookup(&key, viewport.as_raw()) {
-        return Ok(Some(target(hit)));
+        return Ok(Some(make_target(roi, hit)));
     }
 
     let requested_space = client.configured_space.unwrap_or(Space::Norm1000);
-    let (reply, size) = request(ctx, client, viewport.clone(), query, requested_space).await?;
-    let (answers, space) = candidate_answers(&reply, client.configured_space)?;
+    let (mut reply, mut size) =
+        request(ctx, client, viewport.clone(), query, requested_space).await?;
+    let mut parsed_candidates = candidate_answers(&reply, client.configured_space)?;
+    // When the brain sees the full desktop but the active window doesn't contain
+    // the requested control (e.g. terminal focused while clicking a browser/game),
+    // automatically fall back to searching the full observation once.
+    if scoped.is_none() && roi != obs.bounds && parsed_candidates.0.is_empty() {
+        let active_title = obs
+            .active_window
+            .as_ref()
+            .map(|w| w.title.as_str())
+            .unwrap_or("");
+        tracing::info!(
+            target: "deskdive::models::motor",
+            stage = "active_window_miss_fallback",
+            query,
+            active_window = active_title,
+            roi_w = roi.width,
+            roi_h = roi.height,
+            "GROUNDED_MISS"
+        );
+        roi = obs.bounds;
+        viewport = crop(obs, roi)?;
+        key = GroundingCacheKey::for_view(obs, roi, &viewport, query);
+        if let Some(hit) = client.cache.lock().unwrap().lookup(&key, viewport.as_raw()) {
+            return Ok(Some(make_target(roi, hit)));
+        }
+        let fallback = request(ctx, client, viewport.clone(), query, requested_space).await?;
+        reply = fallback.0;
+        size = fallback.1;
+        parsed_candidates = candidate_answers(&reply, client.configured_space)?;
+    }
+    let (answers, space) = parsed_candidates;
     let parse_point = |answer| {
         parse(
             answer,
@@ -201,6 +229,16 @@ pub(super) async fn locate(
     };
     let [answer] = answers else {
         if answers.is_empty() {
+            let reply_preview: String = reply.to_string().chars().take(120).collect();
+            tracing::info!(
+                target: "deskdive::models::motor",
+                stage = "pass1_not_found",
+                query,
+                roi_w = roi.width,
+                roi_h = roi.height,
+                reply = %reply_preview,
+                "GROUNDED_MISS"
+            );
             return Ok(None);
         }
         let mut candidates = Vec::with_capacity(answers.len());
@@ -208,7 +246,7 @@ pub(super) async fn locate(
             let (point, bounds) = parse_point(candidate)?.ok_or_else(invalid)?;
             candidates.push(GroundingCandidate {
                 label: candidate_label(candidate)?.into(),
-                point: absolute(point),
+                point: project(point, roi, obs.bounds),
                 bounds,
             });
         }
@@ -218,6 +256,12 @@ pub(super) async fn locate(
         }));
     };
     let Some((mut point, mut bounds)) = parse_point(answer)? else {
+        tracing::info!(
+            target: "deskdive::models::motor",
+            stage = "pass1_parse_none",
+            query,
+            "GROUNDED_MISS"
+        );
         return Ok(None);
     };
     if client.refine == Refine::Always
@@ -226,31 +270,53 @@ pub(super) async fn locate(
         let region = refine_region(roi, point)?;
         let image = crop(obs, region)?;
         let dimensions = image.dimensions();
-        let (reply, size) = request(ctx, client, image, query, requested_space).await?;
-        let (options, space) = candidate_answers(&reply, client.configured_space)?;
-        let [single] = options else { return Ok(None) };
-        let Some((refined, refined_bounds)) =
-            parse(single, size, dimensions, region, space, requested_space)?
-        else {
-            return Ok(None);
-        };
-        let refined = project(refined, region, roi);
-        let dx = (refined.x - point.x) * f64::from(roi.width - 1);
-        let dy = (refined.y - point.y) * f64::from(roi.height - 1);
-        if dx.hypot(dy) > 80.0_f64.max(0.08 * f64::from(roi.width.min(roi.height))) {
-            // A sibling control may have been selected. Require a new observation.
-            return Ok(None);
+        if let Ok((refine_reply, refine_size)) =
+            request(ctx, client, image, query, requested_space).await
+            && let Ok((options, refine_space)) =
+                candidate_answers(&refine_reply, client.configured_space)
+            && let [single] = options
+            && let Ok(Some((refined, refined_bounds))) = parse(
+                single,
+                refine_size,
+                dimensions,
+                region,
+                refine_space,
+                requested_space,
+            )
+        {
+            let refined = project(refined, region, roi);
+            let dx = (refined.x - point.x) * f64::from(roi.width - 1);
+            let dy = (refined.y - point.y) * f64::from(roi.height - 1);
+            if dx.hypot(dy) <= 80.0_f64.max(0.08 * f64::from(roi.width.min(roi.height))) {
+                point = refined;
+                bounds = refined_bounds;
+            } else {
+                tracing::info!(
+                    target: "deskdive::models::motor",
+                    stage = "refine_drift_keep_pass1",
+                    query,
+                    drift_px = format_args!("{:.1}", dx.hypot(dy)),
+                    "GROUNDED_MISS"
+                );
+            }
+        } else {
+            tracing::info!(
+                target: "deskdive::models::motor",
+                stage = "refine_miss_keep_pass1",
+                query,
+                "GROUNDED_MISS"
+            );
         }
-        point = refined;
-        bounds = refined_bounds;
     }
     let value = CachedGrounding { point, bounds };
-    let abs = absolute(point);
+    let abs = project(point, roi, obs.bounds);
     tracing::info!(
         target: "deskdive::models::motor",
         query,
         x = format_args!("{:.3}", abs.x),
         y = format_args!("{:.3}", abs.y),
+        roi_w = roi.width,
+        roi_h = roi.height,
         "GROUNDED_TARGET"
     );
     client
@@ -258,7 +324,7 @@ pub(super) async fn locate(
         .lock()
         .unwrap()
         .insert(key, viewport.as_raw(), value);
-    Ok(Some(target(value)))
+    Ok(Some(make_target(roi, value)))
 }
 
 async fn request(
@@ -281,12 +347,11 @@ async fn request(
     };
     let prompt = match client.reply_format {
         Format::Json => format!(
-            "Localize the UI element {query:?}.\n\
-         Only when no matching element is visible, set found to false and omit coordinates.\n\
-         Return only JSON. For a visible match, choose a point inside the control and return \
+            "Localize the UI control, icon, game button, or graphic element matching {query:?}.\n\
+         Always prefer returning the single best visible match (choose a point near the center of the element) as \
          {{\"x\":<{kind} 0-{x}>,\"y\":<{kind} 0-{y}>,\"space\":\"{space}\"}}.\n\
-         For multiple plausible matches return a candidates array of labeled points with x and y, and space {space}. \
-         Coordinates are relative to this image, from top left to bottom right."
+         Only return {{\"found\":false}} if nothing matching is visible anywhere in this image.\n\
+         Return only raw JSON (no markdown fences). Coordinates are relative to this image, from top left to bottom right."
         ),
         format => {
             let shape = match format {
@@ -789,5 +854,138 @@ mod tests {
             }
             other => panic!("expected candidates, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn active_window_miss_falls_back_to_full_screen_and_refine_miss_keeps_pass1() {
+        use crate::{
+            config::{AppConfig, EnvFileStore},
+            desktop::WindowInfo,
+            models::{MotorGoal, Target, routing},
+        };
+        use futures::{StreamExt, TryStreamExt, stream};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let replies = vec![
+            // Call 1 (active_window ROI): miss
+            json!({"found": false}),
+            // Call 2 (full-screen fallback): hit at center
+            json!({"x": 500, "y": 500, "space": "norm1000"}),
+            // Call 3 (refine pass): miss -> must keep Call 2's point!
+            json!({"found": false}),
+        ];
+        let server = tokio::spawn(async move {
+            let mut count = 0usize;
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert_ne!(n, 0);
+                    req.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&req[..pos]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if req.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                count += 1;
+                let body = reply.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            count
+        });
+
+        let source = format!(
+            r#"
+            version = 1
+            control.grounding_refine = "always"
+            routing.motor = "ground"
+            [providers.ground]
+            kind = "openai-grounding"
+            model = "grounder"
+            endpoint = "http://{addr}/ground"
+            vision_max_edge = 100
+        "#
+        );
+        let app = AppConfig::from_toml_str(&source).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let motor = routing::build_models_for_app(&app, &EnvFileStore::new(dir.path().join("env")))
+            .unwrap()
+            .motor;
+
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 100,
+        };
+        let obs = Observation {
+            observation_id: 9,
+            captured_at: tokio::time::Instant::now(),
+            bounds,
+            frame: Arc::new(RgbaImage::new(200, 100)),
+            monitors: vec![],
+            active_window: Some(WindowInfo {
+                id: "win1".into(),
+                app: Some("terminal".into()),
+                title: "PowerShell".into(),
+                editable: None,
+                bounds: Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 80,
+                    height: 80,
+                }),
+            }),
+            pointer: None,
+        };
+        let ctx = Ctx {
+            budget: None,
+            execution_mode: Default::default(),
+            command_origin: None,
+            memory: Default::default(),
+            session_id: "fallback".into(),
+            generation_id: 1,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            cancellation_token: Default::default(),
+        };
+        let event = motor
+            .run(
+                ctx,
+                MotorGoal::Locate {
+                    query: Target::Query("green button".into()),
+                },
+                stream::iter([obs]).boxed(),
+            )
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(server.await.unwrap(), 3);
+        assert_eq!(
+            event,
+            MotorEvent::Target {
+                observation_id: 9,
+                point: NormPoint { x: 0.5, y: 0.5 },
+                bounds: None,
+            }
+        );
     }
 }

@@ -169,11 +169,29 @@ impl Http {
         prompt: String,
         images: Vec<String>,
     ) -> Result<Value, ModelError> {
-        match self.completion(prompt, images, true).await? {
-            Value::String(text) => parse_json(&text),
-            content @ (Value::Object(_) | Value::Array(_)) => Ok(content),
-            _ => Err(ModelError::Protocol("Missing vision answer".into())),
+        let mut last_err = None;
+        for attempt in 0..2 {
+            let reply = self
+                .completion(prompt.clone(), images.clone(), true)
+                .await?;
+            match reply {
+                Value::String(text) => match parse_json(&text) {
+                    Ok(value) => return Ok(value),
+                    Err(err) if attempt == 0 => {
+                        tracing::debug!(
+                            target: "deskdive::models::motor",
+                            raw = %text.chars().take(80).collect::<String>(),
+                            "Retrying malformed structured vision JSON"
+                        );
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
+                },
+                content @ (Value::Object(_) | Value::Array(_)) => return Ok(content),
+                _ => return Err(ModelError::Protocol("Missing vision answer".into())),
+            }
         }
+        Err(last_err.unwrap_or_else(|| ModelError::Protocol("Expected a JSON vision answer".into())))
     }
 
     pub(super) async fn completion(
@@ -247,6 +265,7 @@ pub fn parse_json(text: &str) -> Result<Value, ModelError> {
         .strip_prefix("```json")
         .or_else(|| text.strip_prefix("```"))
         .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
         .unwrap_or(text);
     serde_json::from_str(text)
         .map_err(|_| ModelError::Protocol("Expected a JSON vision answer".into()))
