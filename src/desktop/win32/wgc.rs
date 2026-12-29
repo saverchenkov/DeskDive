@@ -204,6 +204,13 @@ struct Cursor {
 }
 
 #[repr(C)]
+struct Border {
+    base: IInspectable_Vtbl,
+    required: usize,
+    set_required: unsafe extern "system" fn(Raw, bool) -> i32,
+}
+
+#[repr(C)]
 struct CaptureSession {
     base: IInspectable_Vtbl,
     start: Action,
@@ -818,6 +825,21 @@ fn without_cursor(capture: Wgc) -> Result<Wgc> {
         unsafe { (cursor.v().set_enabled)(cursor.0, false) },
         "SetIsCursorCaptureEnabled",
     )?;
+    // Best-effort: disable Windows 11's yellow WGC border so 1 Hz live
+    // observations do not flash the monitor edges every second.
+    if let Ok(border) = capture
+        .session
+        .query::<Border>(GUID::from_u128(0xf2cdd966_22ae_5ea1_9596_3a289344c3be))
+    {
+        let hr = unsafe { (border.v().set_required)(border.0, false) };
+        if hr < 0 {
+            tracing::debug!(
+                target: "deskdive::desktop::win32::wgc",
+                hresult = format_args!("{hr:#010x}"),
+                "SetIsBorderRequired(false) declined"
+            );
+        }
+    }
     Ok(capture)
 }
 
@@ -1031,6 +1053,8 @@ const _: () = {
     use std::mem::offset_of;
     const SLOT: usize = size_of::<usize>();
     assert!(offset_of!(Frame, time) == 7 * SLOT);
+    assert!(offset_of!(Cursor, set_enabled) == 7 * SLOT);
+    assert!(offset_of!(Border, set_required) == 7 * SLOT);
     assert!(offset_of!(Texture, desc) == 10 * SLOT);
     assert!(offset_of!(Context, copy_region) == 46 * SLOT);
     assert!(offset_of!(Context, flush) == 111 * SLOT);
@@ -1127,6 +1151,30 @@ mod observation_tests {
         assert!(
             end <= warm + 16,
             "process handles grew from {warm} to {end}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires hardware WGC on an interactive Windows desktop"]
+    fn borderless_session_property_returns_ok() {
+        let _pixels = super::super::PhysicalPixels::enter().unwrap();
+        let (monitors, revision) = super::super::enumerate_topology().unwrap();
+        let area = monitors[0].bounds;
+        let mut cache = Observations::default();
+        cache.topology(revision);
+        let capture = cache.prepare(area).unwrap().expect("hardware WGC required");
+        let border = capture
+            .session
+            .query::<Border>(GUID::from_u128(0xf2cdd966_22ae_5ea1_9596_3a289344c3be))
+            .expect("IGraphicsCaptureSession3 missing");
+        let mut is_required = true;
+        let get_fn: unsafe extern "system" fn(Raw, *mut bool) -> i32 =
+            unsafe { std::mem::transmute(border.v().required) };
+        let get_hr = unsafe { get_fn(border.0, &mut is_required) };
+        assert_eq!(get_hr, 0, "get_IsBorderRequired failed: {get_hr:#010x}");
+        assert!(
+            !is_required,
+            "IsBorderRequired remained true after without_cursor()"
         );
     }
 

@@ -152,17 +152,20 @@ impl ActionFeedback {
             Primitive::Move { .. } if state.drag && pointer.pressed.is_some() => HudPhase::Dragging,
             Primitive::Move { .. } => HudPhase::Moving,
             Primitive::Press { .. } | Primitive::Release { .. } if state.drag => HudPhase::Dragging,
-            Primitive::Click { .. } | Primitive::Press { .. } | Primitive::Release { .. } => {
-                HudPhase::Clicking
-            }
-            Primitive::Drag { .. } => HudPhase::Dragging,
+            Primitive::Click { .. }
+            | Primitive::HoldMouse { .. }
+            | Primitive::Press { .. }
+            | Primitive::Release { .. } => HudPhase::Clicking,
+            Primitive::Drag { .. } | Primitive::DragPath { .. } => HudPhase::Dragging,
             Primitive::Scroll { .. } => HudPhase::Scrolling,
-            Primitive::Key { .. } | Primitive::Text(_) => HudPhase::Typing,
+            Primitive::Key { .. } | Primitive::HoldKey { .. } | Primitive::Text(_) => {
+                HudPhase::Typing
+            }
         };
         self.cues.send(HudCueKind::Phase(phase));
         let mut impact = None;
         match primitive {
-            Primitive::Click { point, .. } => {
+            Primitive::Click { point, .. } | Primitive::HoldMouse { point, .. } => {
                 if let Some(at) = pixel(*point) {
                     self.cues.send(HudCueKind::Target(state.target_at(at)));
                     impact = Some(HudCueKind::Click { at });
@@ -170,6 +173,14 @@ impl ActionFeedback {
             }
             Primitive::Drag { from, to, .. } => {
                 if let (Some(from), Some(to)) = (pixel(*from), pixel(*to)) {
+                    self.cues.send(HudCueKind::Drag { from, to });
+                    impact = Some(HudCueKind::Target(state.target_at(to)));
+                }
+            }
+            Primitive::DragPath { points, .. } => {
+                if let (Some(&from_pt), Some(&to_pt)) = (points.first(), points.last())
+                    && let (Some(from), Some(to)) = (pixel(from_pt), pixel(to_pt))
+                {
                     self.cues.send(HudCueKind::Drag { from, to });
                     impact = Some(HudCueKind::Target(state.target_at(to)));
                 }
@@ -205,7 +216,9 @@ impl ActionFeedback {
                     });
                 }
             }
-            Primitive::Key { chord } => impact = shortcut(chord).map(HudCueKind::Shortcut),
+            Primitive::Key { chord } | Primitive::HoldKey { chord, .. } => {
+                impact = shortcut(chord).map(HudCueKind::Shortcut)
+            }
             Primitive::Text(_) | Primitive::Scroll { .. } => {}
         }
         (pointer, impact)

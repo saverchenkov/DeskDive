@@ -7,6 +7,7 @@ use tokio::time::Instant;
 
 use crate::desktop::{NormPoint, Rect};
 
+pub mod caption_hud;
 pub mod companion;
 mod fake;
 pub(crate) mod foreground;

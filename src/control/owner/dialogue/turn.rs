@@ -1109,6 +1109,12 @@ impl Owner {
                     }
                 }
                 let _ = self.events.send(SessionEvent::Text(text));
+                if !self.models.capabilities.speech_input
+                    && let Some(turn) = self.turn.as_ref().filter(|turn| turn.origin == origin)
+                    && !turn.answer.trim().is_empty()
+                {
+                    crate::overlay::caption_hud::show(&turn.answer);
+                }
             }
         }
     }

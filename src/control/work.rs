@@ -28,6 +28,7 @@ impl Update {
             Self::Ready(
                 Action::Move { target }
                 | Action::Click { target, .. }
+                | Action::HoldMouse { target, .. }
                 | Action::Scroll { target, .. }
                 | Action::Inspect {
                     target: Some(target),
@@ -461,8 +462,13 @@ impl Work {
         let anchor = match &primitive {
             Primitive::Move { point }
             | Primitive::Click { point, .. }
+            | Primitive::HoldMouse { point, .. }
             | Primitive::Scroll { target: point, .. }
             | Primitive::Drag { from: point, .. } => Some(target(*point)?.point),
+            Primitive::DragPath { points, .. } => points
+                .first()
+                .map(|p| target(*p).map(|t| t.point))
+                .transpose()?,
             Primitive::Press { .. } => {
                 Some(target(press.ok_or(DesktopError::StaleObservation(id))?)?.point)
             }
@@ -480,9 +486,30 @@ impl Work {
                     button: *button,
                     count: *count,
                 },
+                Primitive::HoldMouse {
+                    point,
+                    button,
+                    hold_ms,
+                } => ResolvedStep::HoldMouse {
+                    target: target(*point)?,
+                    button: *button,
+                    hold_ms: *hold_ms,
+                },
                 Primitive::Drag { from, to, .. } => ResolvedStep::Drag {
                     from: target(*from)?,
                     to: target(*to)?,
+                },
+                Primitive::DragPath {
+                    points,
+                    button,
+                    duration_ms,
+                } => ResolvedStep::DragPath {
+                    points: points
+                        .iter()
+                        .map(|p| target(*p))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    button: *button,
+                    duration_ms: *duration_ms,
                 },
                 Primitive::Scroll { target: p, delta } => ResolvedStep::Scroll {
                     target: target(*p)?,
@@ -490,6 +517,10 @@ impl Work {
                 },
                 Primitive::Key { chord } => ResolvedStep::Key {
                     chord: chord.clone(),
+                },
+                Primitive::HoldKey { chord, hold_ms } => ResolvedStep::HoldKey {
+                    chord: chord.clone(),
+                    hold_ms: *hold_ms,
                 },
                 Primitive::Text(text) => ResolvedStep::Text(text.clone()),
                 _ => return Err(a.refuse(RefusalCode::StaleContext)),
@@ -646,8 +677,39 @@ impl Work {
                 from: self.locate(frame, source, from, "drag.from").await?,
                 to: self.locate(frame, source, to, "drag.to").await?,
             },
+            Update::Ready(Action::DragPath {
+                points,
+                button,
+                duration_ms,
+            }) => {
+                let mut resolved = Vec::with_capacity(points.len());
+                for pt in points {
+                    resolved.push(
+                        self.locate(frame, source, &Target::Point(*pt), "drag_path")
+                            .await?,
+                    );
+                }
+                ResolvedStep::DragPath {
+                    points: resolved,
+                    button: *button,
+                    duration_ms: *duration_ms,
+                }
+            }
+            Update::Ready(Action::HoldMouse {
+                target,
+                button,
+                hold_ms,
+            }) => ResolvedStep::HoldMouse {
+                target: self.locate(frame, source, target, "click").await?,
+                button: *button,
+                hold_ms: *hold_ms,
+            },
             Update::Ready(Action::Key { chord }) => ResolvedStep::Key {
                 chord: chord.clone(),
+            },
+            Update::Ready(Action::HoldKey { chord, hold_ms }) => ResolvedStep::HoldKey {
+                chord: chord.clone(),
+                hold_ms: *hold_ms,
             },
             Update::Ready(Action::Text(text)) => ResolvedStep::Text(text.clone()),
             Update::SemanticAction { intent, target, .. } => {
@@ -1192,6 +1254,68 @@ impl Work {
             }
             Update::Ready(Action::Key { chord }) => {
                 (self.apply(&before, Primitive::Key { chord }).await?, None)
+            }
+            Update::Ready(Action::HoldKey { chord, hold_ms }) => (
+                self.apply(&before, Primitive::HoldKey { chord, hold_ms })
+                    .await?,
+                None,
+            ),
+            Update::Ready(Action::DragPath {
+                points,
+                button,
+                duration_ms,
+            }) => {
+                effect = "The pointer dragged smoothly along the path.".into();
+                let start = points
+                    .first()
+                    .copied()
+                    .ok_or_else(|| ControlError::InvalidRequest("Empty drag_path".into()))?;
+                let end = *points.last().unwrap();
+                let roi = motion::target_roi(
+                    before.bounds,
+                    HudTarget {
+                        point: start.to_pixel(before.bounds)?,
+                        bounds: None,
+                    },
+                    Some(HudTarget {
+                        point: end.to_pixel(before.bounds)?,
+                        bounds: None,
+                    }),
+                );
+                let receipt = self
+                    .apply(
+                        &before,
+                        Primitive::DragPath {
+                            points,
+                            button,
+                            duration_ms,
+                        },
+                    )
+                    .await?;
+                (receipt, roi)
+            }
+            Update::Ready(Action::HoldMouse {
+                target,
+                button,
+                hold_ms,
+            }) => {
+                effect = "The mouse button was held on the target.".into();
+                let located = self
+                    .locate(&before, before.bounds, &target, "click")
+                    .await?;
+                let point = NormPoint::from_pixel(before.bounds, located.point.0, located.point.1)?;
+                let roi = motion::target_roi(before.bounds, located, None);
+                let receipt = self
+                    .apply(
+                        &before,
+                        Primitive::HoldMouse {
+                            point,
+                            button,
+                            hold_ms,
+                        },
+                    )
+                    .await?;
+                (receipt, roi)
             }
             Update::Ready(Action::Text(text)) => {
                 (self.apply(&before, Primitive::Text(text)).await?, None)

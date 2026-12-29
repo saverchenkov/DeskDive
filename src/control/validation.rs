@@ -149,6 +149,38 @@ impl ControlValidation {
                 check_target("from", from)?;
                 check_target("to", to)
             }
+            Action::DragPath {
+                points,
+                duration_ms,
+                ..
+            } => {
+                require(
+                    (2..=32).contains(&points.len()),
+                    "drag_path.points must contain 2 to 32 points",
+                )?;
+                for (i, pt) in points.iter().enumerate() {
+                    require(
+                        super::canvas::point(*pt),
+                        &format!("points[{i}] must be in [0,1]"),
+                    )?;
+                }
+                if let Some(ms) = duration_ms {
+                    require(
+                        (50..=5_000).contains(ms),
+                        "drag_path.duration_ms must be in [50,5000]",
+                    )?;
+                }
+                Ok(())
+            }
+            Action::HoldMouse {
+                target, hold_ms, ..
+            } => {
+                check_target("target", target)?;
+                require(
+                    (1..=5_000).contains(hold_ms),
+                    "click.hold_ms must be in [1,5000]",
+                )
+            }
             Action::Scroll { target, delta } => {
                 check_target("target", target)?;
                 require(
@@ -161,6 +193,17 @@ impl ControlValidation {
                 require(
                     chord.iter().all(|key| !key.trim().is_empty()),
                     "chord must contain nonblank key names",
+                )
+            }
+            Action::HoldKey { chord, hold_ms } => {
+                require(!chord.is_empty(), "Empty key chord")?;
+                require(
+                    chord.iter().all(|key| !key.trim().is_empty()),
+                    "chord must contain nonblank key names",
+                )?;
+                require(
+                    (1..=5_000).contains(hold_ms),
+                    "key.hold_ms must be in [1,5000]",
                 )
             }
             Action::Text(text) => require(!text.is_empty(), "Text must not be empty"),

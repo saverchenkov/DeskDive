@@ -35,7 +35,7 @@ const SILENCE_TAIL_FRAMES: u8 = 6;
 /// 256-byte per-field / 352-byte per-event inline budget.
 const LOG_TEXT_CHUNK_BYTES: usize = 220;
 const LOG_JSON_MAX_BYTES: usize = 200;
-const DUPLEX_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, move, scroll, key, text, semantic_action). Never say you cannot control the mouse or interact with apps or games; act directly using normalized [0,1] coordinates from the live 1 FPS screen feed.";
+const DUPLEX_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, drag_path, move, scroll, key, text, semantic_action, arrow, circle, label, annotate). Never say you cannot control the mouse or interact with apps or games; act directly using normalized [0,1] coordinates from the live 1 FPS screen feed. For curved or multi-segment drags around obstacles without releasing the mouse button, use drag_path with 3 to 16 waypoints. For holding a key or mouse button down (such as driving or charging), pass hold_ms on key or click. Your messages are shown silently as a brief on-screen overlay caption (never read aloud), so keep replies short, direct, and under 1-2 sentences, and use arrow/circle/label/annotate when pointing out UI elements.";
 
 fn compact_json_for_log(value: &Value, max_bytes: usize) -> String {
     let raw = serde_json::to_string(value).unwrap_or_else(|_| "{}".into());
@@ -220,6 +220,7 @@ fn interactions_usage(usage: &Value) -> Value {
 pub(in crate::models) struct GeminiDuplex {
     model: String,
     is_duplex: bool,
+    mute_output: bool,
     generation_config: Option<Value>,
     transcript_buffers: HashMap<String, (String, String)>,
     turn_active: bool,
@@ -236,6 +237,7 @@ impl GeminiDuplex {
         Self {
             model: bare,
             is_duplex,
+            mute_output: profile.mute_output.unwrap_or(false),
             generation_config: generation_config(profile),
             transcript_buffers: HashMap::new(),
             turn_active: false,
@@ -350,7 +352,7 @@ impl InteractiveWire for GeminiDuplex {
                 &session_meta,
                 InteractiveCapabilities {
                     audio_input: true,
-                    audio_output: true,
+                    audio_output: !self.mute_output,
                     vision: brain,
                     tools: setup.get("tools").is_some(),
                     max_fps: Some(1),
@@ -371,6 +373,7 @@ impl InteractiveWire for GeminiDuplex {
 
     fn interrupted(&mut self) {
         self.flush_all_transcripts();
+        crate::overlay::caption_hud::clear();
         self.turn_active = false;
     }
 
@@ -487,6 +490,9 @@ impl InteractiveWire for GeminiDuplex {
                 }
             }
             "output.audio.append" => {
+                if self.mute_output {
+                    return Ok(events);
+                }
                 if eligible
                     && let Some(data) = value["data"].as_str()
                     && !data.is_empty()
@@ -536,6 +542,7 @@ impl InteractiveWire for GeminiDuplex {
                         events.push(Event::Transcript(text.into()));
                     } else if eligible {
                         self.turn_active = true;
+                        crate::overlay::caption_hud::show(&entry.1);
                         events.push(Event::Text(text.into()));
                     }
                 }
@@ -879,5 +886,33 @@ mod tests {
             .unwrap();
         assert!(matches!(&evs[0], Event::Committed));
         assert!(!wire.transcript_buffers.contains_key("u1"));
+
+        // mute_output suppresses speaker audio while preserving text captions.
+        let mut muted_profile = ProfileConfig::default();
+        muted_profile.mute_output = Some(true);
+        let mut muted = GeminiDuplex::new("gemini-live-duplex-1", &muted_profile);
+        let audible_b64 = STANDARD.encode(
+            500i16
+                .to_le_bytes()
+                .into_iter()
+                .chain(600i16.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            muted
+                .decode(
+                    json!({"event_type": "output.audio.append", "data": audible_b64}),
+                    &not_stale,
+                )
+                .unwrap()
+                .is_empty()
+        );
+        let text_evs = muted
+            .decode(
+                json!({"event_type": "output.transcript.delta", "source": "model", "text": "Dragging around post."}),
+                &not_stale,
+            )
+            .unwrap();
+        assert!(matches!(&text_evs[0], Event::Text(t) if t == "Dragging around post."));
     }
 }

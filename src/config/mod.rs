@@ -405,6 +405,8 @@ pub struct ProviderConfig {
     pub context_window: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplex: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute_output: Option<bool>,
     pub vision_max_edge: Option<u32>,
     pub vision_detail: Option<String>,
     pub cache: Option<ProviderCacheConfig>,
@@ -975,6 +977,7 @@ impl ProviderConfig {
             voice: self.voice.clone(),
             context_window: self.context_window,
             duplex: self.duplex,
+            mute_output: self.mute_output,
             timeout_secs: self.timeout_secs,
             vision_max_edge: self.vision_max_edge,
             grounding_space: None,

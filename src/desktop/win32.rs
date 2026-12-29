@@ -403,9 +403,20 @@ impl Coverage {
             if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
                 return 1;
             }
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            let class = window_class(hwnd);
+            if pid == std::process::id()
+                && matches!(
+                    class.as_deref(),
+                    Some("DeskDive.PlanHud" | "DeskDive.CaptionHud")
+                )
+            {
+                return 1;
+            }
             let mut affinity = WDA_NONE;
             let known = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 };
-            let is_hud_layer = window_class(hwnd).as_deref() == Some("DeskDive.Layer");
+            let is_hud_layer = class.as_deref() == Some("DeskDive.Layer");
             let has_protected_affinity = known && affinity != WDA_NONE;
             let hud_proven = is_hud_layer
                 && capture::proven(

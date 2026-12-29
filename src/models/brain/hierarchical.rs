@@ -276,12 +276,23 @@ fn humanize_update(update: &Update) -> String {
                     summarize_target(to)
                 )
             }
+            Action::DragPath { points, .. } => {
+                format!("Dragging curved path ({} points)", points.len())
+            }
+            Action::HoldMouse {
+                target, hold_ms, ..
+            } => {
+                format!("Holding {} ({hold_ms} ms)", summarize_target(target))
+            }
             Action::Move { target } => format!("Moving pointer to {}", summarize_target(target)),
             Action::Scroll { target, delta } => {
                 let dir = if *delta < 0 { "down" } else { "up" };
                 format!("Scrolling {dir} at {}", summarize_target(target))
             }
             Action::Key { chord } => format!("Pressing {}", chord.join("+")),
+            Action::HoldKey { chord, hold_ms } => {
+                format!("Holding {} ({hold_ms} ms)", chord.join("+"))
+            }
             Action::Text(t) => {
                 let preview: String = t.chars().take(28).collect();
                 if t.chars().count() > 28 {
@@ -344,11 +355,23 @@ fn summarize_update(update: &Update) -> String {
                 summarize_target(from),
                 summarize_target(to)
             ),
+            Action::DragPath { points, .. } => format!("drag_path({} pts)", points.len()),
+            Action::HoldMouse {
+                target,
+                button,
+                hold_ms,
+            } => format!(
+                "hold_mouse({}, {button:?}, {hold_ms}ms)",
+                summarize_target(target)
+            ),
             Action::Move { target } => format!("move({})", summarize_target(target)),
             Action::Scroll { target, delta } => {
                 format!("scroll({}, delta={delta})", summarize_target(target))
             }
             Action::Key { chord } => format!("key({})", chord.join("+")),
+            Action::HoldKey { chord, hold_ms } => {
+                format!("hold_key({}, {hold_ms}ms)", chord.join("+"))
+            }
             Action::Text(t) => format!("text({} chars)", t.chars().count()),
             Action::Wait(d) => format!("wait({}ms)", d.as_millis()),
             Action::Inspect { target } => match target {

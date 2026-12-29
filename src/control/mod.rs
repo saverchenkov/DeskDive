@@ -531,12 +531,27 @@ pub enum Action {
         from: Target,
         to: Target,
     },
+    DragPath {
+        points: Vec<NormPoint>,
+        button: MouseButton,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    HoldMouse {
+        target: Target,
+        button: MouseButton,
+        hold_ms: u64,
+    },
     Scroll {
         target: Target,
         delta: i32,
     },
     Key {
         chord: Vec<String>,
+    },
+    HoldKey {
+        chord: Vec<String>,
+        hold_ms: u64,
     },
     Text(String),
     Inspect {
@@ -568,8 +583,11 @@ impl std::fmt::Debug for Action {
             Self::Move { .. } => "Action::Move",
             Self::Click { .. } => "Action::Click",
             Self::Drag { .. } => "Action::Drag",
+            Self::DragPath { .. } => "Action::DragPath",
+            Self::HoldMouse { .. } => "Action::HoldMouse",
             Self::Scroll { .. } => "Action::Scroll",
             Self::Key { .. } => "Action::Key",
+            Self::HoldKey { .. } => "Action::HoldKey",
             Self::Text { .. } => "Action::Text",
             Self::Inspect { .. } => "Action::Inspect",
             Self::Wait { .. } => "Action::Wait",
@@ -616,12 +634,26 @@ pub enum ResolvedStep {
         from: ResolvedTarget,
         to: ResolvedTarget,
     },
+    DragPath {
+        points: Vec<ResolvedTarget>,
+        button: MouseButton,
+        duration_ms: Option<u64>,
+    },
+    HoldMouse {
+        target: ResolvedTarget,
+        button: MouseButton,
+        hold_ms: u64,
+    },
     Scroll {
         target: ResolvedTarget,
         delta: i32,
     },
     Key {
         chord: Vec<String>,
+    },
+    HoldKey {
+        chord: Vec<String>,
+        hold_ms: u64,
     },
     Text(String),
     Wait(Duration),
@@ -637,8 +669,11 @@ impl std::fmt::Debug for ResolvedStep {
             Self::Move { .. } => "ResolvedStep::Move",
             Self::Click { .. } => "ResolvedStep::Click",
             Self::Drag { .. } => "ResolvedStep::Drag",
+            Self::DragPath { .. } => "ResolvedStep::DragPath",
+            Self::HoldMouse { .. } => "ResolvedStep::HoldMouse",
             Self::Scroll { .. } => "ResolvedStep::Scroll",
             Self::Key { .. } => "ResolvedStep::Key",
+            Self::HoldKey { .. } => "ResolvedStep::HoldKey",
             Self::Text { .. } => "ResolvedStep::Text",
             Self::Wait { .. } => "ResolvedStep::Wait",
             Self::LaunchApp { .. } => "ResolvedStep::LaunchApp",
@@ -650,11 +685,16 @@ impl std::fmt::Debug for ResolvedStep {
 
 impl ResolvedAction {
     pub fn preview(&self) -> Option<ConfirmPreview> {
-        match self.step {
+        match &self.step {
             ResolvedStep::Move(target)
             | ResolvedStep::Click { target, .. }
-            | ResolvedStep::Scroll { target, .. } => Some(ConfirmPreview::target(target)),
+            | ResolvedStep::HoldMouse { target, .. }
+            | ResolvedStep::Scroll { target, .. } => Some(ConfirmPreview::target(*target)),
             ResolvedStep::Drag { from, to } => Some(ConfirmPreview::drag(from.point, to.point)),
+            ResolvedStep::DragPath { points, .. } => match (points.first(), points.last()) {
+                (Some(from), Some(to)) => Some(ConfirmPreview::drag(from.point, to.point)),
+                _ => None,
+            },
             _ => None,
         }
     }

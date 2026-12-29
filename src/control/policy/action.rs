@@ -124,12 +124,15 @@ impl PolicyAction {
             Self::ReadOnly | Self::Native(Step::Wait(_)) => (Effect::ReadOnly, Class::ReadOnly),
             Self::Native(Step::StillExport) => (Effect::StillExport, Class::StillExport),
             Self::Native(Step::Move(_)) => (Effect::DesktopInput, Class::Move),
-            Self::Native(Step::Click { .. }) | Self::PressButton { .. } => {
-                (Effect::DesktopInput, Class::Click)
+            Self::Native(Step::Click { .. } | Step::HoldMouse { .. })
+            | Self::PressButton { .. } => (Effect::DesktopInput, Class::Click),
+            Self::Native(Step::Drag { .. } | Step::DragPath { .. }) => {
+                (Effect::DesktopInput, Class::Drag)
             }
-            Self::Native(Step::Drag { .. }) => (Effect::DesktopInput, Class::Drag),
             Self::Native(Step::Scroll { .. }) => (Effect::DesktopInput, Class::Scroll),
-            Self::Native(Step::Key { .. }) => (Effect::DesktopInput, Class::Key),
+            Self::Native(Step::Key { .. } | Step::HoldKey { .. }) => {
+                (Effect::DesktopInput, Class::Key)
+            }
             Self::Native(Step::Text(_)) => (Effect::DesktopInput, Class::Text),
             Self::Native(Step::FocusWindow(_)) => (Effect::DesktopInput, Class::FocusWindow),
             Self::Native(Step::LaunchApp(_)) => (Effect::DesktopInput, Class::LaunchApp),

@@ -502,11 +502,13 @@ impl Work {
         if let Some(bound) = a.bound.get() {
             return Ok(bound.decision());
         }
-        let anchor = match pin.step {
+        let anchor = match &pin.step {
             ResolvedStep::Move(t)
             | ResolvedStep::Click { target: t, .. }
+            | ResolvedStep::HoldMouse { target: t, .. }
             | ResolvedStep::Scroll { target: t, .. }
             | ResolvedStep::Drag { from: t, .. } => Some(t.point),
+            ResolvedStep::DragPath { points, .. } => points.first().map(|t| t.point),
             _ => None,
         };
         let action = if a.effect == Effect::ExternalInput {

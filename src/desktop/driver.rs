@@ -854,6 +854,81 @@ impl<D: Driver> Action<'_, D> {
         }
     }
 
+    async fn travel_path(
+        &self,
+        id: u64,
+        points: &[(i32, i32)],
+        duration_ms: Option<u64>,
+        monitors: &[MonitorInfo],
+    ) -> Result<(), DesktopError> {
+        if points.len() < 2 {
+            return Ok(());
+        }
+        let mut cumulative = Vec::with_capacity(points.len());
+        cumulative.push(0.0f64);
+        let mut total_len = 0.0f64;
+        for seg in points.windows(2) {
+            let dx = f64::from(seg[1].0 - seg[0].0);
+            let dy = f64::from(seg[1].1 - seg[0].1);
+            total_len += dx.hypot(dy);
+            cumulative.push(total_len);
+        }
+        let ms = duration_ms.map(|d| d.clamp(50, 5_000)).unwrap_or_else(|| {
+            let base = (240.0 + 0.35 * total_len).clamp(240.0, 2_200.0).round() as u64;
+            match self.pacing {
+                ActionPacing::Calm => (base * 4 / 3).min(3_000),
+                ActionPacing::Standard => base,
+                ActionPacing::Fast => (base * 3 / 4).max(160),
+            }
+        });
+        let duration = Duration::from_millis(ms);
+        let ticks = ((ms * 60).div_ceil(1000) as u32).max(2);
+        let started = Instant::now();
+        let mut last = points[0];
+        for i in 1..ticks {
+            let deadline = started + duration * i / ticks;
+            if Instant::now() > deadline {
+                continue;
+            }
+            self.wait_until(deadline).await?;
+            let target_dist = if total_len <= 0.0 {
+                0.0
+            } else {
+                total_len * (f64::from(i) / f64::from(ticks))
+            };
+            // Locate segment containing `target_dist`.
+            let seg_idx = cumulative
+                .partition_point(|&d| d <= target_dist)
+                .saturating_sub(1)
+                .min(points.len() - 2);
+            let seg_start = cumulative[seg_idx];
+            let seg_len = (cumulative[seg_idx + 1] - seg_start).max(1e-6);
+            let local_t = ((target_dist - seg_start) / seg_len).clamp(0.0, 1.0);
+            let a = points[seg_idx];
+            let b = points[seg_idx + 1];
+            let point = (
+                (f64::from(a.0) + f64::from(b.0 - a.0) * local_t).round() as i32,
+                (f64::from(a.1) + f64::from(b.1 - a.1) * local_t).round() as i32,
+            );
+            if point == last {
+                continue;
+            }
+            if !monitors.is_empty() && !monitors.iter().any(|m| m.bounds.contains(point.0, point.1))
+            {
+                continue;
+            }
+            self.motion(point)?;
+            last = point;
+        }
+        self.wait_until(started + duration).await?;
+        self.resolve_current(id)?;
+        let end = *points.last().unwrap();
+        if end != last {
+            self.motion(end)?;
+        }
+        Ok(())
+    }
+
     async fn run(&self, p: &Primitive) -> Result<(), DesktopError> {
         self.check()?;
         let id = self.observation_id;
@@ -972,6 +1047,49 @@ impl<D: Driver> Action<'_, D> {
                 }
                 self.set_at(Held::Button(*button), false, Some(to))?;
             }
+            Primitive::DragPath {
+                points,
+                button,
+                duration_ms,
+            } => {
+                if points.len() < 2 {
+                    return Err(DesktopError::InvalidInput(
+                        "drag_path requires at least 2 points".into(),
+                    ));
+                }
+                let pixels: Vec<(i32, i32)> = points
+                    .iter()
+                    .map(|pt| target_pixel(*pt))
+                    .collect::<Result<_, _>>()?;
+                let start = pixels[0];
+                let end = *pixels.last().unwrap();
+                self.glide_to(id, start, &monitors).await?;
+                self.preflight().await?;
+                self.set_at(Held::Button(*button), true, Some(start))?;
+                if let Err(error) = self.travel_path(id, &pixels, *duration_ms, &monitors).await {
+                    let _ = self.set(Held::Button(*button), false);
+                    return Err(error);
+                }
+                self.set_at(Held::Button(*button), false, Some(end))?;
+            }
+            Primitive::HoldMouse {
+                point,
+                button,
+                hold_ms,
+            } => {
+                let target = target_pixel(*point)?;
+                self.glide_to(id, target, &monitors).await?;
+                tokio::task::yield_now().await;
+                self.resolve_current(id)?;
+                self.preflight().await?;
+                self.set_at(Held::Button(*button), true, Some(target))?;
+                let hold = Duration::from_millis((*hold_ms).clamp(1, 5_000));
+                if let Err(error) = self.wait_until(Instant::now() + hold).await {
+                    let _ = self.set(Held::Button(*button), false);
+                    return Err(error);
+                }
+                self.set_at(Held::Button(*button), false, Some(target))?;
+            }
             Primitive::Scroll { target, delta } => {
                 let target = target_pixel(*target)?;
                 if !sampled {
@@ -1008,6 +1126,25 @@ impl<D: Driver> Action<'_, D> {
                 for key in chord.iter().rev() {
                     self.set(Held::Key(key.clone()), false)?;
                 }
+            }
+            Primitive::HoldKey { chord, hold_ms } => {
+                if chord.is_empty() || chord.iter().any(String::is_empty) {
+                    return Err(DesktopError::InvalidInput("chord".into()));
+                }
+                for (index, key) in chord.iter().enumerate() {
+                    self.driver
+                        .before_key_down(key, &chord[..index], &self.token, &self.interrupted)
+                        .await?;
+                    self.preflight().await?;
+                    self.set(Held::Key(key.clone()), true)?;
+                    tokio::task::yield_now().await;
+                }
+                let hold = Duration::from_millis((*hold_ms).clamp(1, 5_000));
+                let wait_res = self.wait_until(Instant::now() + hold).await;
+                for key in chord.iter().rev() {
+                    let _ = self.set(Held::Key(key.clone()), false);
+                }
+                wait_res?;
             }
             Primitive::Text(text) => {
                 self.preflight().await?;

@@ -88,6 +88,7 @@ pub(crate) struct TransmittedObservations {
     tracking: bool,
     offered: Option<(u64, Rect, u64)>,
     sent: Option<(u64, Rect, u64)>,
+    prev_sent: Option<(u64, u64)>,
     unchanged: Option<u64>,
 }
 
@@ -102,6 +103,7 @@ impl TransmittedObservations {
         }
         self.tracking = true;
         self.sent = None;
+        self.prev_sent = None;
         self.unchanged = None;
     }
 
@@ -120,6 +122,11 @@ impl TransmittedObservations {
         match delivery {
             FrameDelivery::Sent(sent) if sent == id => {
                 self.tracking = true;
+                if let Some((prev_id, _, prev_rev)) = self.sent
+                    && prev_id != id
+                {
+                    self.prev_sent = Some((prev_id, prev_rev));
+                }
                 self.sent = self.offered;
                 self.unchanged = None;
             }
@@ -143,6 +150,18 @@ impl TransmittedObservations {
         let (id, _, sent_revision) = self.sent?;
         ((id == current || self.unchanged == Some(current)) && revision == sent_revision)
             .then_some(id)
+    }
+
+    /// Accept the latest or immediately preceding delivered frame at the same
+    /// scene revision so a background 1 Hz live video tick never NACKs an
+    /// in-flight tool call emitted against the frame just seen by the model.
+    pub fn accepts_live_id(&self, id: u64, revision: u64) -> bool {
+        if !self.tracking {
+            return true;
+        }
+        self.sent.is_some_and(|(s, _, r)| s == id && r == revision)
+            || self.prev_sent == Some((id, revision))
+            || (self.unchanged == Some(id) && self.sent.is_some_and(|(_, _, r)| r == revision))
     }
 }
 

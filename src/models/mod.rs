@@ -606,6 +606,8 @@ pub struct ProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplex: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute_output: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision_max_edge: Option<u32>,

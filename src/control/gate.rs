@@ -327,8 +327,11 @@ pub(super) fn effect(update: &Update) -> Effect {
             Action::Move { .. }
             | Action::Click { .. }
             | Action::Drag { .. }
+            | Action::DragPath { .. }
+            | Action::HoldMouse { .. }
             | Action::Scroll { .. }
             | Action::Key { .. }
+            | Action::HoldKey { .. }
             | Action::Text(_) => Effect::DesktopInput,
             Action::Inspect { .. }
             | Action::Wait(_)
@@ -503,6 +506,10 @@ pub(super) fn risk_band(update: &Update) -> Option<RiskBand> {
                 target: Target::Query(label),
                 ..
             }
+            | Action::HoldMouse {
+                target: Target::Query(label),
+                ..
+            }
             | Action::Drag {
                 to: Target::Query(label),
                 ..
@@ -567,16 +574,27 @@ pub(super) fn summary(update: &Update) -> String {
     let detail = match update {
         Update::Block(block) => format!("Run {} steps", block.steps().len()),
         Update::Ready(Action::Key { chord }) => chord.join("+"),
+        Update::Ready(Action::HoldKey { chord, hold_ms }) => {
+            format!("Hold {} ({hold_ms} ms)", chord.join("+"))
+        }
         Update::Ready(Action::Wait(delay)) => format!("Wait {} ms", delay.as_millis()),
         Update::Ready(Action::Text(text)) => format!("Type {}", visible_payload(text)),
         Update::Ready(Action::Click {
             target: Target::Query(label),
             ..
         }) => format!("Click {label}"),
+        Update::Ready(Action::HoldMouse {
+            target: Target::Query(label),
+            hold_ms,
+            ..
+        }) => format!("Hold {label} ({hold_ms} ms)"),
         Update::Ready(Action::Drag {
             to: Target::Query(label),
             ..
         }) => format!("Drag to {label}"),
+        Update::Ready(Action::DragPath { points, .. }) => {
+            format!("Drag path ({} pts)", points.len())
+        }
         Update::SemanticAction { intent, target, .. }
             if intent.eq_ignore_ascii_case("clipboard_paste") && !target.is_empty() =>
         {
@@ -682,6 +700,32 @@ pub(super) fn details(
             display: None,
             effect: None,
         },
+        Update::Ready(Action::DragPath { points, .. }) => ReviewDetails {
+            action: ReviewAction::Drag,
+            target: points.first().zip(points.last()).map(|(a, b)| {
+                format!(
+                    "{:.0}%, {:.0}% -> {:.0}%, {:.0}% ({} pts)",
+                    a.x * 100.,
+                    a.y * 100.,
+                    b.x * 100.,
+                    b.y * 100.,
+                    points.len()
+                )
+            }),
+            application: None,
+            display: None,
+            effect: None,
+        },
+        Update::Ready(Action::HoldMouse { target, button, .. }) => ReviewDetails {
+            action: ReviewAction::Click {
+                button: *button,
+                count: 1,
+            },
+            target: target_text(target),
+            application: None,
+            display: None,
+            effect: None,
+        },
         Update::Ready(Action::Scroll { target, delta }) => ReviewDetails {
             action: ReviewAction::Scroll { delta: *delta },
             target: target_text(target),
@@ -689,7 +733,7 @@ pub(super) fn details(
             display: None,
             effect: None,
         },
-        Update::Ready(Action::Key { chord }) => ReviewDetails {
+        Update::Ready(Action::Key { chord } | Action::HoldKey { chord, .. }) => ReviewDetails {
             action: ReviewAction::Key {
                 chord: chord.clone(),
             },

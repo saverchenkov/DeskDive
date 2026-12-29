@@ -27,7 +27,7 @@ impl FinishOnSuccess {
             "annotate" | "circle" | "box" | "arrow" | "label" | "clear" | "move" => {
                 Self::OnExecuted
             }
-            "key" | "text" | "click" | "drag" | "scroll" => Self::OnConfirmed,
+            "key" | "text" | "click" | "drag" | "drag_path" | "scroll" => Self::OnConfirmed,
             _ => Self::Never,
         }
     }
@@ -102,16 +102,28 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "click",
-            "Move the pointer to a target and click it (defaults to one left click; no separate move call needed). After clicking, inspect the updated screenshot: if the requested change is now visible (even if verification reports uncertain), finish by replying briefly with no tool calls instead of clicking again.",
+            "Move the pointer to a target and click it (defaults to one left click; no separate move call needed). Pass hold_ms (1 to 5000) to press and hold the button before releasing. After clicking, inspect the updated screenshot: if the requested change is now visible (even if verification reports uncertain), finish by replying briefly with no tool calls instead of clicking again.",
             json!({"target":target,
-            "button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":u8::MAX}}),
+            "button":{"type":"string","enum":["left","middle","right"]},
+            "count":{"type":"integer","minimum":1,"maximum":u8::MAX},
+            "hold_ms":{"type":"integer","minimum":1,"maximum":5000,"description":"Optional milliseconds to hold the mouse button down before releasing."}}),
             &["target"],
         ),
         function(
             "drag",
-            "Drag from one target to another. After acting, inspect the updated screenshot before repeating.",
+            "Drag in a straight line from one target to another. For curved or multi-waypoint drags without releasing the mouse button, use drag_path instead.",
             json!({"from":target,"to":target}),
             &["from", "to"],
+        ),
+        function(
+            "drag_path",
+            "Press and continuously drag through 2 to 32 normalized [0,1] waypoints without releasing the mouse button until the final point. Use this for curved paths around obstacles (puzzles, slingshots, drawing, sliders).",
+            json!({
+                "points":{"type":"array","minItems":2,"maxItems":32,"items":point,"description":"Ordered normalized [0,1] waypoints from start to end."},
+                "button":{"type":"string","enum":["left","middle","right"]},
+                "duration_ms":{"type":"integer","minimum":50,"maximum":5000,"description":"Optional total drag duration in ms (auto-paced if omitted)."}
+            }),
+            &["points"],
         ),
         function(
             "scroll",
@@ -121,8 +133,11 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "key",
-            r#"Press a key chord. Supply separate key names, e.g. ["Ctrl","L"]."#,
-            json!({"chord":{"type":"array","items":string}}),
+            r#"Press a key chord. Supply separate key names, e.g. ["Ctrl","L"]. Pass hold_ms (1 to 5000) to hold the key(s) down before releasing."#,
+            json!({
+                "chord":{"type":"array","items":string},
+                "hold_ms":{"type":"integer","minimum":1,"maximum":5000,"description":"Optional milliseconds to hold the key chord down before releasing."}
+            }),
             &["chord"],
         ),
         function("text", "Type text", json!({"text":string}), &["text"]),
@@ -775,9 +790,8 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
         "move" => Action::Move {
             target: target(&args["target"], "target")?,
         },
-        "click" => Action::Click {
-            target: target(&args["target"], "target")?,
-            button: match args.get("button") {
+        "click" => {
+            let button = match args.get("button") {
                 None | Some(Value::Null) => MouseButton::Left,
                 Some(value) => match value.as_str() {
                     Some("left") => MouseButton::Left,
@@ -785,25 +799,87 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                     Some("right") => MouseButton::Right,
                     _ => return Err(invalid("button must be left, middle or right")),
                 },
-            },
-            count: match args.get("count") {
-                None | Some(Value::Null) => 1,
-                Some(n) => integer(n, "count must be an integer in [1,255]")?,
-            },
-        },
+            };
+            let hold_ms: Option<u64> = match args.get("hold_ms") {
+                None | Some(Value::Null) => None,
+                Some(n) => Some(integer(n, "hold_ms must be an integer in [1,5000]")?),
+            };
+            let target = target(&args["target"], "target")?;
+            if let Some(hold_ms) = hold_ms.filter(|&ms| ms > 0) {
+                Action::HoldMouse {
+                    target,
+                    button,
+                    hold_ms,
+                }
+            } else {
+                Action::Click {
+                    target,
+                    button,
+                    count: match args.get("count") {
+                        None | Some(Value::Null) => 1,
+                        Some(n) => integer(n, "count must be an integer in [1,255]")?,
+                    },
+                }
+            }
+        }
         "drag" => Action::Drag {
             from: target(&args["from"], "from")?,
             to: target(&args["to"], "to")?,
         },
+        "drag_path" => {
+            let raw_points = args
+                .get("points")
+                .and_then(Value::as_array)
+                .filter(|pts| (2..=32).contains(&pts.len()))
+                .ok_or_else(|| invalid("points must be an array of 2 to 32 normalized points"))?;
+            let points = raw_points
+                .iter()
+                .enumerate()
+                .map(|(i, raw)| {
+                    if let Some(inner) = raw.get("point") {
+                        point(inner, &format!("points[{i}].point"))
+                    } else {
+                        point(raw, &format!("points[{i}]"))
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let button = match args.get("button") {
+                None | Some(Value::Null) => MouseButton::Left,
+                Some(value) => match value.as_str() {
+                    Some("left") => MouseButton::Left,
+                    Some("middle") => MouseButton::Middle,
+                    Some("right") => MouseButton::Right,
+                    _ => return Err(invalid("button must be left, middle or right")),
+                },
+            };
+            let duration_ms = match args.get("duration_ms") {
+                None | Some(Value::Null) => None,
+                Some(n) => Some(integer(n, "duration_ms must be an integer in [50,5000]")?),
+            };
+            Action::DragPath {
+                points,
+                button,
+                duration_ms,
+            }
+        }
         "scroll" => Action::Scroll {
             target: target(&args["target"], "target")?,
             delta: integer(&args["delta"], "delta must be a signed 32-bit integer")?,
         },
-        "key" => Action::Key {
-            chord: Vec::<String>::deserialize(&args["chord"]).map_err(|_| {
+        "key" => {
+            let chord = Vec::<String>::deserialize(&args["chord"]).map_err(|_| {
                 invalid(r#"chord must be an array of key names, e.g. ["Ctrl","L"]"#)
-            })?,
-        },
+            })?;
+            let hold_ms: Option<u64> = match args.get("hold_ms") {
+                None | Some(Value::Null) => None,
+                Some(n) => Some(integer(n, "hold_ms must be an integer in [1,5000]")?),
+            };
+            if let Some(hold_ms) = hold_ms.filter(|&ms| ms > 0) {
+                Action::HoldKey { chord, hold_ms }
+            } else {
+                Action::Key { chord }
+            }
+        }
         "inspect" => Action::Inspect {
             target: args
                 .get("target")
@@ -1074,5 +1150,50 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_drag_path_and_hold_ms_controls() {
+        let drag = update(
+            "drag_path",
+            json!({
+                "points": [
+                    {"x": 0.91, "y": 0.45},
+                    {"x": 0.80, "y": 0.55},
+                    {"x": 0.86, "y": 0.74}
+                ],
+                "duration_ms": 600
+            }),
+        )
+        .expect("valid drag_path");
+        assert!(matches!(
+            drag,
+            Update::Ready(Action::DragPath {
+                ref points,
+                button: MouseButton::Left,
+                duration_ms: Some(600),
+            }) if points.len() == 3
+        ));
+        assert!(
+            update("drag_path", json!({"points": [{"x": 0.5, "y": 0.5}]})).is_err(),
+            "single-point drag_path must fail"
+        );
+
+        let hold_mouse = update(
+            "click",
+            json!({"target": {"point": {"x": 0.5, "y": 0.5}}, "hold_ms": 400}),
+        )
+        .expect("valid click hold");
+        assert!(matches!(
+            hold_mouse,
+            Update::Ready(Action::HoldMouse { hold_ms: 400, .. })
+        ));
+
+        let hold_key =
+            update("key", json!({"chord": ["Right"], "hold_ms": 750})).expect("valid key hold");
+        assert!(matches!(
+            hold_key,
+            Update::Ready(Action::HoldKey { hold_ms: 750, .. })
+        ));
     }
 }

@@ -23,13 +23,15 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
         }
         Update::Ready(action) => match action {
             Action::Click { target, .. }
+            | Action::HoldMouse { target, .. }
             | Action::Move { target }
             | Action::Scroll { target, .. }
             | Action::Inspect {
                 target: Some(target),
             } => is_explicit(target),
             Action::Drag { from, to } => is_explicit(from) || is_explicit(to),
-            Action::Circle { .. }
+            Action::DragPath { .. }
+            | Action::Circle { .. }
             | Action::Box { .. }
             | Action::Arrow { .. }
             | Action::Label { .. } => true,
@@ -38,6 +40,7 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
             | Action::Stop
             | Action::Wait(_)
             | Action::Key { .. }
+            | Action::HoldKey { .. }
             | Action::Text(_) => false,
         },
         Update::Block(block) => block

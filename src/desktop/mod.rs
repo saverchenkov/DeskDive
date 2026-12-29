@@ -501,12 +501,27 @@ pub enum Primitive {
         to: NormPoint,
         button: MouseButton,
     },
+    DragPath {
+        points: Vec<NormPoint>,
+        button: MouseButton,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    HoldMouse {
+        point: NormPoint,
+        button: MouseButton,
+        hold_ms: u64,
+    },
     Scroll {
         target: NormPoint,
         delta: i32,
     },
     Key {
         chord: Vec<String>,
+    },
+    HoldKey {
+        chord: Vec<String>,
+        hold_ms: u64,
     },
     Text(String),
 }
