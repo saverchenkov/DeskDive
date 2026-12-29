@@ -4,7 +4,13 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::{
-    ModelError, MotorMode, ProfileConfig, media, tools,
+    ModelError, MotorMode, ProfileConfig,
+    gemini_duplex::{
+        DIRECT_CONTROL_GUIDANCE, GROUNDED_CONTROL_GUIDANCE, LOG_JSON_MAX_BYTES,
+        MAX_AUTONOMOUS_NUDGES, compact_json_for_log, describe_tool_action, is_stop_phrase,
+        log_transcript, task_done_declaration,
+    },
+    media, tools,
     transport::{Socket, Transport, invalid_response, receive_live as receive, send},
 };
 pub(in crate::models) use crate::models::exchange::interactive::Live;
@@ -49,13 +55,25 @@ pub(in crate::models) fn route(profile: &ProfileConfig) -> Result<(Url, &str), M
     Ok((url, bare))
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
+struct LiveEnhancements {
+    mute_output: bool,
+    latest_frame_b64: Option<String>,
+    video_frames_sent: u64,
+    user_transcript: String,
+    model_transcript: String,
+    active_goal: Option<String>,
+    autonomous_nudges: u8,
+}
+
+#[derive(Clone, Default)]
 struct GeminiLive {
     model: String,
     stable_prefix: bool,
     generation_config: Value,
     // None once output transcription owns the current turn.
     fallback: Option<String>,
+    live: LiveEnhancements,
 }
 
 /// Only `original` leaves the resolution up to Gemini Live.
@@ -71,6 +89,35 @@ pub(in crate::models) fn generation_config(vision: media::Vision) -> Result<Valu
 }
 
 impl GeminiLive {
+    fn record_user_utterance(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with("[AUTO-CONTINUE") {
+            return;
+        }
+        if is_stop_phrase(trimmed) {
+            self.live.active_goal = None;
+            self.live.autonomous_nudges = 0;
+        } else if trimmed.chars().count() >= 4 {
+            self.live.active_goal = Some(trimmed.chars().take(200).collect());
+            self.live.autonomous_nudges = 0;
+        }
+    }
+
+    fn flush_user_transcript(&mut self) {
+        let text = std::mem::take(&mut self.live.user_transcript);
+        if !text.trim().is_empty() {
+            log_transcript("user", &text);
+            self.record_user_utterance(&text);
+        }
+    }
+
+    fn flush_model_transcript(&mut self) {
+        let text = std::mem::take(&mut self.live.model_transcript);
+        if !text.trim().is_empty() {
+            log_transcript("model", &text);
+        }
+    }
+
     fn request(
         &self,
         prefix: &EpochSnapshot,
@@ -81,15 +128,41 @@ impl GeminiLive {
             "model":self.model, "generationConfig":self.generation_config,
             "inputAudioTranscription":{}, "outputAudioTranscription":{}
         });
-        let parts: Vec<_> = instruction_parts(prefix, self.stable_prefix, base)
+        let has_tools = tools.as_ref().is_some_and(|list| !list.is_empty());
+        let grounded = tools.as_ref().is_some_and(|l| {
+            l.iter().any(|t| {
+                t["name"] == "click"
+                    && t["parameters"]["properties"]["target"]["properties"]
+                        .get("query")
+                        .is_some()
+                    && t["parameters"]["properties"]["target"]["properties"]
+                        .get("point")
+                        .is_none()
+            })
+        });
+        let mut parts: Vec<_> = instruction_parts(prefix, self.stable_prefix, base)
             .into_iter()
             .map(|text| json!({"text":text}))
             .collect();
+        if has_tools {
+            parts.push(json!({"text": if grounded {
+                GROUNDED_CONTROL_GUIDANCE
+            } else {
+                DIRECT_CONTROL_GUIDANCE
+            }}));
+        }
         if !parts.is_empty() {
             setup["systemInstruction"] = json!({"parts":parts});
         }
         if let Some(tools) = tools.filter(|list| !list.is_empty()) {
-            setup["tools"] = json!([{"functionDeclarations":gemini_declarations(tools)}]);
+            let mut decls = gemini_declarations(tools);
+            let mut done = task_done_declaration();
+            if let Some(obj) = done.as_object_mut() {
+                obj.remove("type");
+            }
+            tools::strip_additional_properties(&mut done);
+            decls.push(done);
+            setup["tools"] = json!([{"functionDeclarations":decls}]);
         }
         setup
     }
@@ -128,6 +201,10 @@ impl Live {
                 .is_some_and(|c| c.gemini_prefix == Some(true)),
             fallback: Some(String::new()),
             generation_config: super::gemini_http::generation_config(profile, Some(vision))?,
+            live: LiveEnhancements {
+                mute_output: profile.mute_output.unwrap_or(false),
+                ..Default::default()
+            },
         };
         Ok(Self::with_wire(transport, wire, motor, false, profile))
     }
@@ -156,13 +233,28 @@ impl InteractiveWire for GeminiLive {
             if !ack["setupComplete"].is_object() {
                 return Err(ModelError::Protocol("Expected Gemini setupComplete".into()));
             }
+            self.live.latest_frame_b64 = None;
+            self.live.video_frames_sent = 0;
+            self.live.user_transcript.clear();
+            self.live.model_transcript.clear();
+            self.live.active_goal = None;
+            self.live.autonomous_nudges = 0;
+            let tools_enabled = setup.get("tools").is_some();
+            tracing::info!(
+                target: "deskdive::models::duplex",
+                model = %self.model,
+                transport = "bidi",
+                tools_enabled,
+                "SESSION_STARTED"
+            );
             negotiate(
                 &ack["setupComplete"],
                 InteractiveCapabilities {
                     audio_input: true,
-                    audio_output: true,
+                    audio_output: !self.live.mute_output,
                     vision: brain,
-                    tools: setup.get("tools").is_some(),
+                    tools: tools_enabled,
+                    max_fps: brain.then_some(1),
                     image_prerequisite: brain.then_some(ImagePrerequisite::None),
                     continuation: brain.then_some(ContinuationTrigger::ToolResponse),
                     usage: UsageScope::Live,
@@ -176,27 +268,96 @@ impl InteractiveWire for GeminiLive {
         AudioPolicy::Continuous
     }
 
+    fn interrupted(&mut self) {
+        self.flush_user_transcript();
+        self.flush_model_transcript();
+        self.live.active_goal = None;
+        self.live.autonomous_nudges = 0;
+        crate::overlay::caption_hud::clear();
+    }
+
     fn encode(&mut self, message: Outbound<'_>) -> Frames {
         match message {
-            Outbound::Text(text) => json!({"realtimeInput":{"text":text}}),
+            Outbound::Text(text) => {
+                if !text.trim_start().starts_with("[AUTO-CONTINUE") {
+                    log_transcript("user", text);
+                    self.record_user_utterance(text);
+                }
+                if let Some(frame) = &self.live.latest_frame_b64 {
+                    json!({
+                        "clientContent": {
+                            "turns": [{
+                                "role": "user",
+                                "parts": [
+                                    {"inlineData": {"mimeType": "image/jpeg", "data": frame}},
+                                    {"text": text}
+                                ]
+                            }],
+                            "turnComplete": true
+                        }
+                    })
+                } else {
+                    json!({"realtimeInput":{"text":text}})
+                }
+            }
             Outbound::Audio(pcm) => {
                 let bytes: Vec<_> = pcm.into_iter().flat_map(i16::to_le_bytes).collect();
                 json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":STANDARD.encode(bytes)}}})
             }
             Outbound::Image(data) => {
+                self.live.latest_frame_b64 = Some(data.to_owned());
+                self.live.video_frames_sent = self.live.video_frames_sent.saturating_add(1);
+                if self.live.video_frames_sent == 1 || self.live.video_frames_sent.is_multiple_of(5)
+                {
+                    tracing::info!(
+                        target: "deskdive::models::duplex",
+                        frame = self.live.video_frames_sent,
+                        jpeg_b64_bytes = data.len(),
+                        "VIDEO_FRAME_SENT"
+                    );
+                }
                 json!({"realtimeInput":{"video":{"mimeType":"image/jpeg","data":data}}})
             }
             Outbound::Commit => json!({"realtimeInput":{"audioStreamEnd":true}}),
             Outbound::Answers { items, .. } => {
+                let last_idx = items.len().saturating_sub(1);
                 let responses: Vec<_> = items
                     .into_iter()
-                    .map(|answer| {
+                    .enumerate()
+                    .map(|(idx, answer)| {
+                        let attach_image =
+                            idx == last_idx && self.live.latest_frame_b64.is_some();
+                        let result_summary =
+                            compact_json_for_log(&answer.output, LOG_JSON_MAX_BYTES);
+                        tracing::info!(
+                            target: "deskdive::models::duplex",
+                            call_id = answer.id,
+                            tool = answer.name,
+                            with_image = attach_image,
+                            result = %result_summary,
+                            "TOOL_RESULT"
+                        );
                         let response = if answer.correction {
                             answer.output
                         } else {
                             json!({"result":answer.output})
                         };
-                        json!({"id":answer.id,"name":answer.name,"response":response})
+                        let mut entry = json!({
+                            "id": answer.id,
+                            "name": answer.name,
+                            "response": response
+                        });
+                        if attach_image
+                            && let Some(frame) = &self.live.latest_frame_b64
+                        {
+                            entry["parts"] = json!([{
+                                "inlineData": {
+                                    "mimeType": "image/jpeg",
+                                    "data": frame
+                                }
+                            }]);
+                        }
+                        entry
                     })
                     .collect();
                 json!({"toolResponse":{"functionResponses":responses}})
@@ -232,7 +393,10 @@ impl InteractiveWire for GeminiLive {
             .map(|id| id.as_str().map(String::from).ok_or_else(invalid_response))
             .collect::<Result<Vec<_>, _>>()?;
         let mut calls = Vec::new();
+        let mut direct_replies = Vec::new();
         if eligible && let Some(call) = value.get("toolCall") {
+            self.flush_user_transcript();
+            self.flush_model_transcript();
             for call in call["functionCalls"]
                 .as_array()
                 .filter(|calls| !calls.is_empty())
@@ -244,30 +408,101 @@ impl InteractiveWire for GeminiLive {
                 if withdrawn.iter().any(|old| old == id) {
                     continue;
                 }
+                let name = call["name"].as_str().unwrap_or_default();
+                let args = if name == "save_screenshot" {
+                    call["args"].clone()
+                } else {
+                    call.get("args")
+                        .filter(|v| !v.is_null())
+                        .cloned()
+                        .unwrap_or_else(|| json!({}))
+                };
+                if name == "task_done" {
+                    let summary = args
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Task complete.");
+                    let needs_user = args
+                        .get("needs_user")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    self.live.active_goal = None;
+                    self.live.autonomous_nudges = 0;
+                    crate::overlay::caption_hud::show(summary);
+                    tracing::info!(
+                        target: "deskdive::models::duplex",
+                        needs_user,
+                        summary,
+                        "TASK_DONE"
+                    );
+                    direct_replies.push(json!({
+                        "toolResponse": {
+                            "functionResponses": [{
+                                "id": id,
+                                "name": "task_done",
+                                "response": {"result": {"status": "completed"}}
+                            }]
+                        }
+                    }));
+                    continue;
+                }
+                if name == "inspect"
+                    && let Some(frame) = &self.live.latest_frame_b64
+                {
+                    tracing::info!(
+                        target: "deskdive::models::duplex",
+                        call_id = id,
+                        tool = "inspect",
+                        "INSPECT_DIRECT_FRAME"
+                    );
+                    direct_replies.push(json!({
+                        "toolResponse": {
+                            "functionResponses": [{
+                                "id": id,
+                                "name": "inspect",
+                                "response": {"result": {"status": "ok"}},
+                                "parts": [{
+                                    "inlineData": {
+                                        "mimeType": "image/jpeg",
+                                        "data": frame
+                                    }
+                                }]
+                            }]
+                        }
+                    }));
+                    continue;
+                }
+                let args_summary = compact_json_for_log(&args, LOG_JSON_MAX_BYTES);
+                crate::overlay::caption_hud::show_action(&describe_tool_action(name, &args));
+                tracing::info!(
+                    target: "deskdive::models::duplex",
+                    call_id = id,
+                    tool = name,
+                    args = %args_summary,
+                    "TOOL_CALL"
+                );
                 calls.push(ToolCall {
                     id: id.into(),
-                    name: call["name"].as_str().unwrap_or_default().into(),
-                    args: Ok(if call["name"] == "save_screenshot" {
-                        call["args"].clone()
-                    } else {
-                        call.get("args")
-                            .filter(|v| !v.is_null())
-                            .cloned()
-                            .unwrap_or_else(|| json!({}))
-                    }),
+                    name: name.into(),
+                    args: Ok(args),
                 });
             }
         }
         if !withdrawn.is_empty() {
             events.push(Event::Withdraw(withdrawn));
         }
+        for reply in direct_replies {
+            events.push(Event::DirectReply(reply));
+        }
         if !calls.is_empty() {
             events.push(Event::Calls(calls));
         }
         if let Some(text) = content["inputTranscription"]["text"].as_str() {
+            self.live.user_transcript.push_str(text);
             events.push(Event::Transcript(text.into()));
         }
         if content["inputTranscription"]["finished"] == true && content["interrupted"] != true {
+            self.flush_user_transcript();
             events.push(Event::Committed);
         }
         if eligible {
@@ -280,10 +515,12 @@ impl InteractiveWire for GeminiLive {
                     continue;
                 }
                 if let Some(data) = part.get("inlineData") {
-                    events.push(Event::Audio {
-                        pcm: decode_audio(data)?,
-                        item: None,
-                    });
+                    if !self.live.mute_output {
+                        events.push(Event::Audio {
+                            pcm: decode_audio(data)?,
+                            item: None,
+                        });
+                    }
                 }
                 if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty())
                     && let Some(fallback) = &mut self.fallback
@@ -299,21 +536,45 @@ impl InteractiveWire for GeminiLive {
                 .filter(|s| !s.is_empty())
             {
                 self.fallback = None;
+                self.live.model_transcript.push_str(text);
+                crate::overlay::caption_hud::show(&self.live.model_transcript);
                 events.push(Event::Text(text.into()));
             }
         }
         if content["turnComplete"] == true {
+            self.flush_user_transcript();
             if let Some(text) = self.fallback.replace(String::new())
                 && eligible
                 && !text.is_empty()
             {
+                self.live.model_transcript.push_str(&text);
+                crate::overlay::caption_hud::show(&self.live.model_transcript);
                 events.push(Event::Text(text));
             }
-            events.push(Event::Done {
-                id: None,
-                usage: Value::Null,
-                status: Completion::Completed,
-            });
+            self.flush_model_transcript();
+            if eligible
+                && let Some(goal) = self.live.active_goal.clone()
+                && self.live.autonomous_nudges < MAX_AUTONOMOUS_NUDGES
+            {
+                self.live.autonomous_nudges = self.live.autonomous_nudges.saturating_add(1);
+                let step = self.live.autonomous_nudges;
+                tracing::info!(
+                    target: "deskdive::models::duplex",
+                    nudge = step,
+                    goal = %goal,
+                    "AUTO_CONTINUE"
+                );
+                let prompt = format!(
+                    "[AUTO-CONTINUE {step}/{MAX_AUTONOMOUS_NUDGES}] Active goal: \"{goal}\". Check the attached current desktop screenshot. If visually complete or blocked, call task_done now; otherwise immediately execute the next desktop action without waiting or asking."
+                );
+                events.push(Event::AutoContinue(prompt));
+            } else {
+                events.push(Event::Done {
+                    id: None,
+                    usage: Value::Null,
+                    status: Completion::Completed,
+                });
+            }
         }
         Ok(events)
     }
@@ -369,6 +630,7 @@ mod tests {
             stable_prefix: false,
             fallback: Some(String::new()),
             generation_config: json!({}),
+            ..Default::default()
         };
         let mut text = String::new();
         for content in [
@@ -401,6 +663,7 @@ mod tests {
             stable_prefix: false,
             fallback: Some(String::new()),
             generation_config: json!({}),
+            ..Default::default()
         };
         let events = wire.decode(json!({
             "toolCallCancellation":{"ids":["old"]},
@@ -418,6 +681,7 @@ mod tests {
             stable_prefix: false,
             fallback: Some(String::new()),
             generation_config: generation_config(media::Vision::default()).unwrap(),
+            ..Default::default()
         };
         let prefix = EpochSnapshot {
             execution_mode: ExecutionMode::Guide,
@@ -544,6 +808,7 @@ mod tests {
             stable_prefix: false,
             fallback: Some(String::new()),
             generation_config: generation_config(media::Vision::default()).unwrap(),
+            ..Default::default()
         };
         let events = wire
             .decode(
@@ -576,6 +841,7 @@ mod tests {
             stable_prefix: true,
             fallback: Some(String::new()),
             generation_config: generation_config(media::Vision::default()).unwrap(),
+            ..Default::default()
         };
         let prefix = crate::models::exchange::interactive::tests::snapshot_with_memory();
         let instructions = |setup: &Value| {
@@ -633,5 +899,77 @@ mod tests {
             json!({"responseModalities":["AUDIO"]})
         );
         assert!(matches!(config("invalid"), Err(ModelError::Config(_))));
+    }
+
+    #[test]
+    fn bidi_live1_attaches_inline_image_to_tool_responses_and_self_motivates() {
+        use crate::models::exchange::interactive::Answer;
+        let mut wire = GeminiLive {
+            model: "models/gemini-live-1".into(),
+            fallback: Some(String::new()),
+            live: LiveEnhancements {
+                mute_output: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Cache latest frame via Outbound::Image
+        let _ = wire.encode(Outbound::Image("FRESH_JPEG_B64"));
+
+        // Text prompt carries both inlineData image and text via clientContent
+        let txt = wire.encode(Outbound::Text("Play Gym Boss")).now;
+        assert_eq!(txt[0]["clientContent"]["turns"][0]["parts"][0]["inlineData"]["data"], "FRESH_JPEG_B64");
+        assert_eq!(txt[0]["clientContent"]["turns"][0]["parts"][1]["text"], "Play Gym Boss");
+        assert_eq!(wire.live.active_goal.as_deref(), Some("Play Gym Boss"));
+
+        // Tool response carries multimodal parts.inlineData!
+        let ans = wire
+            .encode(Outbound::Answers {
+                items: vec![Answer {
+                    id: "c1",
+                    name: "click",
+                    output: json!({"status": "verified"}),
+                    correction: false,
+                }],
+                complete: true,
+            })
+            .now;
+        assert_eq!(
+            ans[0]["toolResponse"]["functionResponses"][0]["parts"][0]["inlineData"]["data"],
+            "FRESH_JPEG_B64"
+        );
+
+        // inspect returns DirectReply with inlineData immediately
+        let insp = wire
+            .decode(
+                json!({"toolCall": {"functionCalls": [{"id": "c2", "name": "inspect", "args": {}}]}}),
+                &|_| false,
+            )
+            .unwrap();
+        assert!(matches!(
+            &insp[0],
+            Event::DirectReply(v)
+                if v["toolResponse"]["functionResponses"][0]["parts"][0]["inlineData"]["data"] == "FRESH_JPEG_B64"
+        ));
+
+        // turnComplete without task_done -> AutoContinue!
+        let cont = wire
+            .decode(json!({"serverContent": {"turnComplete": true}}), &|_| false)
+            .unwrap();
+        assert!(matches!(&cont[0], Event::AutoContinue(p) if p.contains("Play Gym Boss")));
+
+        // task_done clears active_goal -> next turnComplete emits Done
+        let done_call = wire
+            .decode(
+                json!({"toolCall": {"functionCalls": [{"id": "c3", "name": "task_done", "args": {"summary": "Cleared!"}}]}}),
+                &|_| false,
+            )
+            .unwrap();
+        assert!(matches!(&done_call[0], Event::DirectReply(_)));
+        assert!(wire.live.active_goal.is_none());
+        let done_ev = wire
+            .decode(json!({"serverContent": {"turnComplete": true}}), &|_| false)
+            .unwrap();
+        assert!(matches!(&done_ev[0], Event::Done { .. }));
     }
 }

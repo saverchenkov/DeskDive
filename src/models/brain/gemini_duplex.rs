@@ -34,13 +34,13 @@ const SILENCE_TAIL_FRAMES: u8 = 6;
 /// Max bytes per logged JSON/transcript field so records never hit `logging::record`'s
 /// 256-byte per-field / 352-byte per-event inline budget.
 const LOG_TEXT_CHUNK_BYTES: usize = 220;
-const LOG_JSON_MAX_BYTES: usize = 200;
+pub(super) const LOG_JSON_MAX_BYTES: usize = 200;
 /// Maximum consecutive self-motivating continuation nudges before yielding.
-const MAX_AUTONOMOUS_NUDGES: u8 = 20;
-const DIRECT_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, drag_path, move, scroll, key, text, semantic_action, arrow, circle, label, annotate). Never say you cannot control the mouse or interact with apps or games; act directly using normalized [0,1] coordinates from the live 1 FPS screen feed. Every live video frame has a subtle 0.1-0.9 coordinate grid with yellow edge ruler labels (top/bottom = x, left/right = y) and a red bullseye + exact (x,y) coordinate tag at your current cursor — ALWAYS read target coordinates directly off the grid lines and adjust precisely using the cursor's (x,y) tag if a click misses. For curved or multi-segment drags around obstacles without releasing the mouse button, use drag_path with 3 to 16 waypoints. For holding a key or mouse button down (such as driving or charging), pass hold_ms on key or click. BE ULTRA-QUIET AND ACTION-FIRST: act silently via tool calls without narrating routine steps, thinking, aiming, or waiting. Never emit filler like 'I'm looking', 'I'm waiting', or 'Trying again'. Only speak a brief 3-10 word message when a task finishes, is blocked, or needs user input (your messages are shown silently on screen, never read aloud).";
-const GROUNDED_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, drag_path, move, scroll, key, text, semantic_action, arrow, circle, label, annotate, task_done). Never say you cannot control the mouse or interact with apps or games. A dedicated precision grounding model locates exact pixels for click, move, scroll, and drag: ALWAYS pass a clear, specific visual description with approximate location in {\"query\": \"...\"} (e.g. {\"query\": \"green right-arrow button at bottom right of game\"} or {\"query\": \"purple menu icon at top left of game\"}). NEVER call inspect — you already receive a live 1 FPS video feed continuously. For curved or multi-segment drags around obstacles without releasing the mouse button, use drag_path with 3 to 16 normalized [0,1] waypoints read off the subtle 0.1-0.9 coordinate grid and yellow edge ruler labels (top/bottom = x, left/right = y; red bullseye + (x,y) tag marks your current cursor). For holding a key or mouse button down, pass hold_ms on key or click. BE ULTRA-QUIET AND ACTION-FIRST: act silently via tool calls without narrating routine steps, thinking, aiming, or waiting. KEEP GOING AUTONOMOUSLY until the user's objective is visually confirmed complete — do not stop after one move or call task_done early; only call task_done when the entire goal is finished or genuinely blocked.";
+pub(super) const MAX_AUTONOMOUS_NUDGES: u8 = 20;
+pub(super) const DIRECT_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, drag_path, move, scroll, key, text, semantic_action, arrow, circle, label, annotate). Never say you cannot control the mouse or interact with apps or games; act directly using normalized [0,1] coordinates from the live 1 FPS screen feed. Every live video frame has a subtle 0.1-0.9 coordinate grid with yellow edge ruler labels (top/bottom = x, left/right = y) and a red bullseye + exact (x,y) coordinate tag at your current cursor — ALWAYS read target coordinates directly off the grid lines and adjust precisely using the cursor's (x,y) tag if a click misses. For curved or multi-segment drags around obstacles without releasing the mouse button, use drag_path with 3 to 16 waypoints. For holding a key or mouse button down (such as driving or charging), pass hold_ms on key or click. BE ULTRA-QUIET AND ACTION-FIRST: act silently via tool calls without narrating routine steps, thinking, aiming, or waiting. Never emit filler like 'I'm looking', 'I'm waiting', or 'Trying again'. Only speak a brief 3-10 word message when a task finishes, is blocked, or needs user input (your messages are shown silently on screen, never read aloud).";
+pub(super) const GROUNDED_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, drag_path, move, scroll, key, text, semantic_action, arrow, circle, label, annotate, task_done). Never say you cannot control the mouse or interact with apps or games. A dedicated precision grounding model locates exact pixels for click, move, scroll, and drag: ALWAYS pass a clear, specific visual description with approximate location in {\"query\": \"...\"} (e.g. {\"query\": \"green right-arrow button at bottom right of game\"} or {\"query\": \"purple menu icon at top left of game\"}). NEVER call inspect unless you need an immediate fresh screenshot — every tool result already includes the updated screenshot automatically. For curved or multi-segment drags around obstacles without releasing the mouse button, use drag_path with 3 to 16 normalized [0,1] waypoints read off the subtle 0.1-0.9 coordinate grid and yellow edge ruler labels (top/bottom = x, left/right = y; red bullseye + (x,y) tag marks your current cursor). For holding a key or mouse button down, pass hold_ms on key or click. BE ULTRA-QUIET AND ACTION-FIRST: act silently via tool calls without narrating routine steps, thinking, aiming, or waiting. KEEP GOING AUTONOMOUSLY until the user's objective is visually confirmed complete — do not stop after one move or call task_done early; only call task_done when the entire goal is finished or genuinely blocked.";
 
-fn task_done_declaration() -> Value {
+pub(super) fn task_done_declaration() -> Value {
     json!({
         "type": "function",
         "name": "task_done",
@@ -62,7 +62,7 @@ fn task_done_declaration() -> Value {
     })
 }
 
-fn is_stop_phrase(text: &str) -> bool {
+pub(super) fn is_stop_phrase(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     matches!(
         lower.trim_end_matches(['.', '!', '?']),
@@ -106,7 +106,7 @@ fn format_point_pct(val: &Value) -> Option<String> {
     Some(format!("{:.0}%, {:.0}%", x * 100.0, y * 100.0))
 }
 
-fn describe_tool_action(name: &str, args: &Value) -> String {
+pub(super) fn describe_tool_action(name: &str, args: &Value) -> String {
     match name {
         "click" => {
             let loc = args
@@ -229,7 +229,7 @@ fn describe_tool_action(name: &str, args: &Value) -> String {
     }
 }
 
-fn compact_json_for_log(value: &Value, max_bytes: usize) -> String {
+pub(super) fn compact_json_for_log(value: &Value, max_bytes: usize) -> String {
     let raw = serde_json::to_string(value).unwrap_or_else(|_| "{}".into());
     if raw.len() <= max_bytes {
         return raw;
@@ -245,7 +245,7 @@ fn compact_json_for_log(value: &Value, max_bytes: usize) -> String {
     out
 }
 
-fn log_transcript(source: &str, text: &str) {
+pub(super) fn log_transcript(source: &str, text: &str) {
     let mut rest = text.trim();
     if rest.is_empty() {
         return;
@@ -277,10 +277,13 @@ fn log_transcript(source: &str, text: &str) {
 }
 
 /// Models routed over Google's Live Interactions API (`v1beta/interactions/live`)
-/// rather than the legacy `BidiGenerateContent` WebSocket endpoint.
+/// True when the configured Gemini Live model must route through the `v1beta`
+/// Live Interactions API (`gemini-live-duplex-1`). `gemini-live-1` routes over
+/// `BidiGenerateContent` so every `toolResponse` can carry native `parts.inlineData`
+/// post-action screenshots without triggering duplicate turns.
 pub(in crate::models) fn is_interactions_model(model: &str) -> bool {
     let bare = model.strip_prefix("models/").unwrap_or(model);
-    bare.starts_with("gemini-live-")
+    bare.starts_with("gemini-live-duplex")
 }
 
 pub(in crate::models) fn endpoint(base: &str) -> Result<Url, ModelError> {
@@ -1015,7 +1018,7 @@ mod tests {
     #[test]
     fn routes_interactions_models_to_v1beta_interactions_live() {
         assert!(is_interactions_model("gemini-live-duplex-1"));
-        assert!(is_interactions_model("models/gemini-live-1"));
+        assert!(!is_interactions_model("models/gemini-live-1"));
         assert!(!is_interactions_model("gemini-4-live"));
         assert!(!is_interactions_model("gemini-3.8-live"));
 
