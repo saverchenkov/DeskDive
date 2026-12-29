@@ -38,7 +38,7 @@ pub enum VoiceDeviceState {
     },
 }
 
-const QUEUE_DEPTH: usize = 8;
+const QUEUE_DEPTH: usize = 64;
 const CAPTURE_SAMPLES: usize = 320;
 const PACKET_TIMEOUT: Duration = Duration::from_secs(2);
 

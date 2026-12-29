@@ -820,7 +820,10 @@ impl Session {
                 self.resumed = false;
             }
             BrainInput::Audio(pcm) => {
-                if !self.capabilities.audio_input || pcm.is_empty() || !self.echo.microphone(&pcm) {
+                if !self.capabilities.audio_input
+                    || pcm.is_empty()
+                    || (!self.capabilities.native_duplex && !self.echo.microphone(&pcm))
+                {
                     return Ok(());
                 }
                 self.bind_response();

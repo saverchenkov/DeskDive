@@ -24,6 +24,14 @@ use crate::{
 };
 
 pub(in crate::models) const INTERACTIONS_PATH: &str = "/v1beta/interactions/live";
+/// Target chunk size (100 ms @ 16 kHz mono) for `input.audio.append` frames.
+const MIC_COALESCE_SAMPLES: usize = 1600;
+/// Peak amplitude below which a 40 ms output frame is treated as idle comfort noise.
+const SILENCE_PEAK_THRESHOLD: u16 = 24;
+/// Allow ~240 ms (6 × 40 ms) of natural intra-sentence silence before suppressing
+/// Duplex 1's continuous idle comfort-noise stream.
+const SILENCE_TAIL_FRAMES: u8 = 6;
+const DUPLEX_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, move, scroll, key, text, semantic_action). Never say you cannot control the mouse or interact with apps or games; act directly using normalized [0,1] coordinates from the live 1 FPS screen feed.";
 
 /// Models routed over Google's Live Interactions API (`v1beta/interactions/live`)
 /// rather than the legacy `BidiGenerateContent` WebSocket endpoint.
@@ -81,6 +89,10 @@ pub(in crate::models) fn probe_setup_payload(model: &str, profile: &ProfileConfi
 
 fn generation_config(profile: &ProfileConfig) -> Option<Value> {
     let mut cfg = serde_json::Map::new();
+    cfg.insert(
+        "audio_config".into(),
+        json!({"input_stream": "audio/pcm;rate=16000"}),
+    );
     if let Some(voice) = profile
         .voice
         .as_deref()
@@ -160,6 +172,9 @@ pub(in crate::models) struct GeminiDuplex {
     generation_config: Option<Value>,
     transcript_sources: HashMap<String, String>,
     turn_active: bool,
+    pending_mic: Vec<i16>,
+    silent_out_streak: u8,
+    spoke_recently: bool,
 }
 
 impl GeminiDuplex {
@@ -172,6 +187,9 @@ impl GeminiDuplex {
             generation_config: generation_config(profile),
             transcript_sources: HashMap::new(),
             turn_active: false,
+            pending_mic: Vec::with_capacity(MIC_COALESCE_SAMPLES * 2),
+            silent_out_streak: 0,
+            spoke_recently: false,
         }
     }
 
@@ -186,7 +204,12 @@ impl GeminiDuplex {
             "model": self.model,
             "store": false
         });
-        let instructions = instruction_parts(prefix, false, base).join("\n\n");
+        let has_tools = tools_list.as_ref().is_some_and(|l| !l.is_empty());
+        let mut parts = instruction_parts(prefix, false, base);
+        if has_tools {
+            parts.push(DUPLEX_CONTROL_GUIDANCE.into());
+        }
+        let instructions = parts.join("\n\n");
         if !instructions.trim().is_empty() {
             setup["system_instruction"] = json!(instructions);
         }
@@ -229,6 +252,18 @@ impl InteractiveWire for GeminiDuplex {
             }
             self.transcript_sources.clear();
             self.turn_active = false;
+            self.pending_mic.clear();
+            self.silent_out_streak = 0;
+            self.spoke_recently = false;
+            // Declare 16 kHz mono PCM input stream explicitly after session creation.
+            send(
+                socket,
+                json!({
+                    "event_type": "input.audio.start",
+                    "mime_type": "audio/pcm;rate=16000"
+                }),
+            )
+            .await?;
             let session_meta = json!({
                 "id": ack["interaction_id"],
                 "capabilities": {
@@ -247,6 +282,7 @@ impl InteractiveWire for GeminiDuplex {
                     continuation: brain.then_some(ContinuationTrigger::ToolResponse),
                     usage: UsageScope::Live,
                     no_store: true,
+                    native_duplex: self.is_duplex,
                     ..Default::default()
                 },
             )
@@ -282,7 +318,12 @@ impl InteractiveWire for GeminiDuplex {
                 }
             }
             Outbound::Audio(pcm) => {
-                let bytes: Vec<_> = pcm.into_iter().flat_map(i16::to_le_bytes).collect();
+                self.pending_mic.extend(pcm);
+                if self.pending_mic.len() < MIC_COALESCE_SAMPLES {
+                    return Frames::default();
+                }
+                let drained: Vec<i16> = self.pending_mic.drain(..).collect();
+                let bytes: Vec<_> = drained.into_iter().flat_map(i16::to_le_bytes).collect();
                 json!({
                     "event_type": "input.audio.append",
                     "data": STANDARD.encode(bytes)
@@ -351,11 +392,25 @@ impl InteractiveWire for GeminiDuplex {
                     && let Some(data) = value["data"].as_str()
                     && !data.is_empty()
                 {
+                    let pcm = media::pcm(data)?;
+                    if self.is_duplex {
+                        let audible = pcm
+                            .iter()
+                            .any(|&s| s.unsigned_abs() > SILENCE_PEAK_THRESHOLD);
+                        if audible {
+                            self.spoke_recently = true;
+                            self.silent_out_streak = 0;
+                        } else {
+                            self.silent_out_streak = self.silent_out_streak.saturating_add(1);
+                            if !self.spoke_recently || self.silent_out_streak > SILENCE_TAIL_FRAMES
+                            {
+                                self.spoke_recently = false;
+                                return Ok(events);
+                            }
+                        }
+                    }
                     self.turn_active = true;
-                    events.push(Event::Audio {
-                        pcm: media::pcm(data)?,
-                        item: None,
-                    });
+                    events.push(Event::Audio { pcm, item: None });
                 }
             }
             "output.audio.stop" => {}
@@ -519,11 +574,23 @@ mod tests {
             req["generation_config"]["speech_config"][0]["voice"],
             "Puck"
         );
+        assert_eq!(
+            req["generation_config"]["audio_config"]["input_stream"],
+            "audio/pcm;rate=16000"
+        );
+        assert!(
+            req["system_instruction"]
+                .as_str()
+                .unwrap()
+                .contains("full direct mouse and keyboard control")
+        );
 
         // Duplex 1 drops discrete mid-session text (avoids 1007 disconnect).
         assert!(duplex.encode(Outbound::Text("hello")).now.is_empty());
 
-        let audio = duplex.encode(Outbound::Audio(vec![0, 100])).now;
+        // Mic frames coalesce to 100 ms (1600 samples @ 16 kHz) before sending.
+        assert!(duplex.encode(Outbound::Audio(vec![0; 320])).now.is_empty());
+        let audio = duplex.encode(Outbound::Audio(vec![100; 1280])).now;
         assert_eq!(audio[0]["event_type"], "input.audio.append");
         assert!(audio[0]["data"].as_str().is_some());
 
@@ -595,17 +662,37 @@ mod tests {
             .unwrap();
         assert!(matches!(&evs[0], Event::Text(t) if t == "Clicking center."));
 
-        let pcm_b64 = STANDARD.encode([1u8, 0u8, 2u8, 0u8]);
+        // Pure idle silence frames are suppressed on Duplex 1.
+        let silent_b64 = STANDARD.encode([1u8, 0u8, 2u8, 0u8]);
         let evs = wire
             .decode(
                 json!({
                     "event_type": "output.audio.append",
-                    "data": pcm_b64
+                    "data": silent_b64
                 }),
                 &not_stale,
             )
             .unwrap();
-        assert!(matches!(&evs[0], Event::Audio { pcm, .. } if pcm == &vec![1i16, 2i16]));
+        assert!(evs.is_empty());
+
+        // Audible frames (peak > 24) pass through cleanly.
+        let audible_b64 = STANDARD.encode(
+            500i16
+                .to_le_bytes()
+                .into_iter()
+                .chain(600i16.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let evs = wire
+            .decode(
+                json!({
+                    "event_type": "output.audio.append",
+                    "data": audible_b64
+                }),
+                &not_stale,
+            )
+            .unwrap();
+        assert!(matches!(&evs[0], Event::Audio { pcm, .. } if pcm == &vec![500i16, 600i16]));
 
         let evs = wire
             .decode(

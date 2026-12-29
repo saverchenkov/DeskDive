@@ -80,6 +80,10 @@ pub struct InteractiveCapabilities {
     pub requires_capabilities_preflight: bool,
     pub supports_playback_ack: bool,
     pub no_response_create: bool,
+    /// Native server-side full-duplex models (e.g. `gemini-live-duplex-1`)
+    /// handle continuous microphone input alongside speaker playback directly;
+    /// local EchoGate suppression would drop user speech mid-turn.
+    pub native_duplex: bool,
 }
 
 impl InteractiveCapabilities {

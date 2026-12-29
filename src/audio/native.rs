@@ -521,6 +521,9 @@ fn renderer<T: SizedSample + FromSample<f32>>(
     let mut current: Option<Packet> = None;
     let mut offset = 0;
     let mut tapped = [0i16; 480];
+    let mut primed = cfg!(test);
+    let mut prebuffer_frames: u32 = 0;
+    let prebuffer_cap = (config.sample_rate / 16).max(1); // ~62 ms jitter pre-buffer
     move |data, info| {
         let mut played = 0;
         let mut completed = 0;
@@ -530,15 +533,41 @@ fn renderer<T: SizedSample + FromSample<f32>>(
             let time = info.timestamp();
             timestamp_ns() + time.playback.duration_since(time.callback).as_nanos() as u64
         });
+        // Small jitter pre-buffer when transitioning from idle so 40 ms live
+        // WebSocket packets don't stutter on the first slight network delay.
+        if !primed {
+            let queued = rx.len();
+            if queued >= 3 || (queued > 0 && prebuffer_frames >= prebuffer_cap) {
+                primed = true;
+                prebuffer_frames = 0;
+            } else {
+                if queued > 0 {
+                    prebuffer_frames = prebuffer_frames
+                        .saturating_add((data.len() / usize::from(config.channels).max(1)) as u32);
+                } else {
+                    prebuffer_frames = 0;
+                }
+                data.fill(T::EQUILIBRIUM);
+                return;
+            }
+        }
         // Consume just enough 24 kHz input for this output buffer. A partial
         // packet stays in the callback until the next device request.
-        'frames: for frame in data.chunks_exact_mut(usize::from(config.channels)) {
+        let mut underrun = false;
+        for frame in data.chunks_exact_mut(usize::from(config.channels)) {
+            if underrun {
+                frame.fill(T::EQUILIBRIUM);
+                continue;
+            }
             while samples.is_empty() {
                 if current.is_none() {
                     current = rx.try_recv().ok();
                 }
                 let Some(packet) = current.as_mut() else {
-                    break 'frames;
+                    underrun = true;
+                    primed = false;
+                    prebuffer_frames = 0;
+                    break;
                 };
                 let sample = packet.source[offset];
                 offset += 1;
@@ -562,6 +591,10 @@ fn renderer<T: SizedSample + FromSample<f32>>(
                         completed += 1;
                     }
                 }
+            }
+            if underrun {
+                frame.fill(T::EQUILIBRIUM);
+                continue;
             }
             frame.fill(T::from_sample(samples.pop_front().unwrap()));
             played += 1;
