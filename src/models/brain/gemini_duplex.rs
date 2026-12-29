@@ -31,7 +31,58 @@ const SILENCE_PEAK_THRESHOLD: u16 = 24;
 /// Allow ~240 ms (6 × 40 ms) of natural intra-sentence silence before suppressing
 /// Duplex 1's continuous idle comfort-noise stream.
 const SILENCE_TAIL_FRAMES: u8 = 6;
+/// Max bytes per logged JSON/transcript field so records never hit `logging::record`'s
+/// 256-byte per-field / 352-byte per-event inline budget.
+const LOG_TEXT_CHUNK_BYTES: usize = 220;
+const LOG_JSON_MAX_BYTES: usize = 200;
 const DUPLEX_CONTROL_GUIDANCE: &str = "You have full direct mouse and keyboard control on the user's desktop via the provided tools (click, drag, move, scroll, key, text, semantic_action). Never say you cannot control the mouse or interact with apps or games; act directly using normalized [0,1] coordinates from the live 1 FPS screen feed.";
+
+fn compact_json_for_log(value: &Value, max_bytes: usize) -> String {
+    let raw = serde_json::to_string(value).unwrap_or_else(|_| "{}".into());
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let limit = max_bytes.saturating_sub(3);
+    let mut end = limit.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&raw[..end]);
+    out.push_str("...");
+    out
+}
+
+fn log_transcript(source: &str, text: &str) {
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return;
+    }
+    let is_user = source == "user";
+    while !rest.is_empty() {
+        let split = if rest.len() <= LOG_TEXT_CHUNK_BYTES {
+            rest.len()
+        } else {
+            let mut end = LOG_TEXT_CHUNK_BYTES;
+            while end > 0 && !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            rest[..end]
+                .rfind(char::is_whitespace)
+                .filter(|&idx| idx > 0)
+                .unwrap_or(end)
+        };
+        let chunk = rest[..split].trim();
+        if !chunk.is_empty() {
+            if is_user {
+                tracing::info!(target: "deskdive::models::duplex", text = chunk, "USER_SAID");
+            } else {
+                tracing::info!(target: "deskdive::models::duplex", text = chunk, "MODEL_SAID");
+            }
+        }
+        rest = rest[split..].trim_start();
+    }
+}
 
 /// Models routed over Google's Live Interactions API (`v1beta/interactions/live`)
 /// rather than the legacy `BidiGenerateContent` WebSocket endpoint.
@@ -170,11 +221,12 @@ pub(in crate::models) struct GeminiDuplex {
     model: String,
     is_duplex: bool,
     generation_config: Option<Value>,
-    transcript_sources: HashMap<String, String>,
+    transcript_buffers: HashMap<String, (String, String)>,
     turn_active: bool,
     pending_mic: Vec<i16>,
     silent_out_streak: u8,
     spoke_recently: bool,
+    video_frames_sent: u64,
 }
 
 impl GeminiDuplex {
@@ -185,11 +237,25 @@ impl GeminiDuplex {
             model: bare,
             is_duplex,
             generation_config: generation_config(profile),
-            transcript_sources: HashMap::new(),
+            transcript_buffers: HashMap::new(),
             turn_active: false,
             pending_mic: Vec::with_capacity(MIC_COALESCE_SAMPLES * 2),
             silent_out_streak: 0,
             spoke_recently: false,
+            video_frames_sent: 0,
+        }
+    }
+
+    fn flush_transcript(&mut self, id: &str) -> Option<String> {
+        let (source, text) = self.transcript_buffers.remove(id)?;
+        log_transcript(&source, &text);
+        Some(source)
+    }
+
+    fn flush_all_transcripts(&mut self) {
+        let entries: Vec<(String, (String, String))> = self.transcript_buffers.drain().collect();
+        for (_id, (source, text)) in entries {
+            log_transcript(&source, &text);
         }
     }
 
@@ -250,11 +316,21 @@ impl InteractiveWire for GeminiDuplex {
                     "Expected Gemini interaction.created".into(),
                 ));
             }
-            self.transcript_sources.clear();
+            self.transcript_buffers.clear();
             self.turn_active = false;
             self.pending_mic.clear();
             self.silent_out_streak = 0;
             self.spoke_recently = false;
+            self.video_frames_sent = 0;
+            let interaction_id = ack["interaction_id"].as_str().unwrap_or("");
+            let tools_enabled = setup.get("tools").is_some();
+            tracing::info!(
+                target: "deskdive::models::duplex",
+                model = %self.model,
+                interaction_id,
+                tools_enabled,
+                "SESSION_STARTED"
+            );
             // Declare 16 kHz mono PCM input stream explicitly after session creation.
             send(
                 socket,
@@ -294,6 +370,7 @@ impl InteractiveWire for GeminiDuplex {
     }
 
     fn interrupted(&mut self) {
+        self.flush_all_transcripts();
         self.turn_active = false;
     }
 
@@ -310,6 +387,7 @@ impl InteractiveWire for GeminiDuplex {
                     }
                     Frames::default()
                 } else {
+                    log_transcript("user", text);
                     json!({
                         "event_type": "input",
                         "content": [{"type": "text", "text": text}]
@@ -330,17 +408,38 @@ impl InteractiveWire for GeminiDuplex {
                 })
                 .into()
             }
-            Outbound::Image(data) => json!({
-                "event_type": "input.video.append",
-                "mime_type": "image/jpeg",
-                "data": data
-            })
-            .into(),
+            Outbound::Image(data) => {
+                self.video_frames_sent = self.video_frames_sent.saturating_add(1);
+                if self.video_frames_sent == 1 || self.video_frames_sent.is_multiple_of(5) {
+                    tracing::info!(
+                        target: "deskdive::models::duplex",
+                        frame = self.video_frames_sent,
+                        jpeg_b64_bytes = data.len(),
+                        "VIDEO_FRAME_SENT"
+                    );
+                }
+                json!({
+                    "event_type": "input.video.append",
+                    "mime_type": "image/jpeg",
+                    "data": data
+                })
+                .into()
+            }
             Outbound::Answers { items, .. } => {
                 let frames = items
                     .into_iter()
                     .map(|answer| {
                         let is_error = answer.output.get("error").is_some_and(|e| !e.is_null());
+                        let result_summary =
+                            compact_json_for_log(&answer.output, LOG_JSON_MAX_BYTES);
+                        tracing::info!(
+                            target: "deskdive::models::duplex",
+                            call_id = answer.id,
+                            tool = answer.name,
+                            is_error,
+                            result = %result_summary,
+                            "TOOL_RESULT"
+                        );
                         json!({
                             "event_type": "function_result",
                             "call_id": answer.id,
@@ -417,19 +516,23 @@ impl InteractiveWire for GeminiDuplex {
             "output.transcript.start" => {
                 if let Some(id) = value["transcript_id"].as_str() {
                     let source = value["source"].as_str().unwrap_or("model").to_owned();
-                    self.transcript_sources.insert(id.to_owned(), source);
+                    self.transcript_buffers
+                        .insert(id.to_owned(), (source, String::new()));
                 }
             }
             "output.transcript.delta" => {
                 let text = value["text"].as_str().unwrap_or_default();
                 if !text.is_empty() {
-                    let source = value["transcript_id"]
-                        .as_str()
-                        .and_then(|id| self.transcript_sources.get(id))
-                        .map(String::as_str)
-                        .or_else(|| value["source"].as_str())
-                        .unwrap_or("model");
-                    if source == "user" {
+                    let explicit_source = value["source"].as_str();
+                    let key = value["transcript_id"].as_str().map_or_else(
+                        || format!("__{}__", explicit_source.unwrap_or("model")),
+                        str::to_owned,
+                    );
+                    let entry = self.transcript_buffers.entry(key).or_insert_with(|| {
+                        (explicit_source.unwrap_or("model").to_owned(), String::new())
+                    });
+                    entry.1.push_str(text);
+                    if entry.0 == "user" {
                         events.push(Event::Transcript(text.into()));
                     } else if eligible {
                         self.turn_active = true;
@@ -439,7 +542,7 @@ impl InteractiveWire for GeminiDuplex {
             }
             "output.transcript.stop" => {
                 if let Some(id) = value["transcript_id"].as_str()
-                    && let Some(source) = self.transcript_sources.remove(id)
+                    && let Some(source) = self.flush_transcript(id)
                     && source == "user"
                 {
                     events.push(Event::Committed);
@@ -453,6 +556,7 @@ impl InteractiveWire for GeminiDuplex {
                         .unwrap_or_default();
                     let name = value["name"].as_str().unwrap_or_default();
                     if !name.is_empty() {
+                        self.flush_all_transcripts();
                         self.turn_active = true;
                         let args = value
                             .get("arguments")
@@ -460,6 +564,14 @@ impl InteractiveWire for GeminiDuplex {
                             .filter(|v| !v.is_null())
                             .cloned()
                             .unwrap_or_else(|| json!({}));
+                        let args_summary = compact_json_for_log(&args, LOG_JSON_MAX_BYTES);
+                        tracing::info!(
+                            target: "deskdive::models::duplex",
+                            call_id = id,
+                            tool = name,
+                            args = %args_summary,
+                            "TOOL_CALL"
+                        );
                         events.push(Event::Calls(vec![ToolCall {
                             id: id.into(),
                             name: name.into(),
@@ -478,6 +590,11 @@ impl InteractiveWire for GeminiDuplex {
                     .map(str::to_owned)
                     .collect();
                 if !ids.is_empty() {
+                    tracing::info!(
+                        target: "deskdive::models::duplex",
+                        count = ids.len(),
+                        "TOOL_CANCELLED"
+                    );
                     events.push(Event::Withdraw(ids));
                 }
             }
@@ -492,10 +609,22 @@ impl InteractiveWire for GeminiDuplex {
                         }
                     }
                     "cancelled" => {
+                        self.flush_all_transcripts();
+                        tracing::info!(
+                            target: "deskdive::models::duplex",
+                            status = "cancelled",
+                            "TURN_STATUS"
+                        );
                         self.turn_active = false;
                         events.push(Event::Interrupted);
                     }
                     "failed" => {
+                        self.flush_all_transcripts();
+                        tracing::warn!(
+                            target: "deskdive::models::duplex",
+                            status = "failed",
+                            "TURN_STATUS"
+                        );
                         self.turn_active = false;
                         events.push(Event::Done {
                             id: None,
@@ -504,6 +633,7 @@ impl InteractiveWire for GeminiDuplex {
                         });
                     }
                     "idle" | "completed" => {
+                        self.flush_all_transcripts();
                         if std::mem::take(&mut self.turn_active) {
                             events.push(Event::Done {
                                 id: None,
@@ -717,5 +847,37 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn compacts_long_json_and_flushes_buffered_transcripts() {
+        let long = json!({"note": "a".repeat(250)});
+        let compact = compact_json_for_log(&long, LOG_JSON_MAX_BYTES);
+        assert!(compact.len() <= LOG_JSON_MAX_BYTES);
+        assert!(compact.ends_with("..."));
+
+        let mut wire = GeminiDuplex::new("gemini-live-duplex-1", &ProfileConfig::default());
+        let not_stale = |_: Option<&str>| false;
+        let _ = wire
+            .decode(
+                json!({"event_type": "output.transcript.start", "transcript_id": "u1", "source": "user"}),
+                &not_stale,
+            )
+            .unwrap();
+        let _ = wire
+            .decode(
+                json!({"event_type": "output.transcript.delta", "transcript_id": "u1", "text": "Open Chrome"}),
+                &not_stale,
+            )
+            .unwrap();
+        assert_eq!(wire.transcript_buffers["u1"].1, "Open Chrome");
+        let evs = wire
+            .decode(
+                json!({"event_type": "output.transcript.stop", "transcript_id": "u1"}),
+                &not_stale,
+            )
+            .unwrap();
+        assert!(matches!(&evs[0], Event::Committed));
+        assert!(!wire.transcript_buffers.contains_key("u1"));
     }
 }
