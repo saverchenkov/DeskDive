@@ -612,7 +612,13 @@ async fn http_error(response: reqwest::Response) -> ModelError {
     }
 }
 
-fn ws_error(_: WsError) -> ModelError {
+fn ws_error(err: WsError) -> ModelError {
+    tracing::error!(
+        target: "deskdive::models::duplex",
+        detail = %err,
+        "WS_ERROR"
+    );
+    crate::models::brain::gemini_duplex::console_event("error", format!("WebSocket error: {err}"));
     ModelError::Transport("WebSocket connection failed".into())
 }
 
@@ -667,6 +673,17 @@ async fn receive_packet(socket: &mut Socket) -> Result<Option<Value>, ModelError
         match message.map_err(ws_error)? {
             Message::Close(Some(frame)) if frame.code != CloseCode::Normal => {
                 let code = u16::from(frame.code);
+                let reason = frame.reason.as_str();
+                tracing::error!(
+                    target: "deskdive::models::duplex",
+                    code,
+                    reason,
+                    "WS_CLOSED"
+                );
+                crate::models::brain::gemini_duplex::console_event(
+                    "error",
+                    format!("WebSocket closed ({code}): {reason}"),
+                );
                 return Err(ModelError::Transport(format!(
                     "WebSocket closed with code {code}"
                 )));

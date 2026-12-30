@@ -205,6 +205,10 @@ pub(super) async fn locate(
             roi_h = roi.height,
             "GROUNDED_MISS"
         );
+        crate::models::brain::gemini_duplex::console_event(
+            "ground",
+            format!("\"{query}\" not in active window ({active_title}); retrying full screen..."),
+        );
         roi = obs.bounds;
         viewport = crop(obs, roi)?;
         key = GroundingCacheKey::for_view(obs, roi, &viewport, query);
@@ -238,6 +242,10 @@ pub(super) async fn locate(
                 roi_h = roi.height,
                 reply = %reply_preview,
                 "GROUNDED_MISS"
+            );
+            crate::models::brain::gemini_duplex::console_event(
+                "ground:miss",
+                format!("\"{query}\" not found ({reply_preview})"),
             );
             return Ok(None);
         }
@@ -318,6 +326,16 @@ pub(super) async fn locate(
         roi_w = roi.width,
         roi_h = roi.height,
         "GROUNDED_TARGET"
+    );
+    crate::models::brain::gemini_duplex::console_event(
+        "ground",
+        format!(
+            "\"{query}\" -> ({:.1}%, {:.1}%) [{}x{}]",
+            abs.x * 100.0,
+            abs.y * 100.0,
+            roi.width,
+            roi.height
+        ),
     );
     client
         .cache

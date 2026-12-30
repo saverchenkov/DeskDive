@@ -905,10 +905,15 @@ impl Session {
                     self.pointing.clear();
                     self.scene.observation_id = None;
                     if self.capabilities.vision && (self.owner.is_none() || step.is_some()) {
+                        let visual_budget = if self.capabilities.max_fps.is_some() {
+                            Duration::from_millis(2500)
+                        } else {
+                            Duration::from_secs(1)
+                        };
                         let deadline = state
                             .and_then(|s| s.deadline)
                             .unwrap_or(ctx.deadline)
-                            .min(Instant::now() + Duration::from_secs(1));
+                            .min(Instant::now() + visual_budget);
                         let hold_result = self.capabilities.continuation
                             == Some(ContinuationTrigger::ToolResponse);
                         self.visual = Some(VisualWait {

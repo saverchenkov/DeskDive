@@ -459,11 +459,23 @@ impl Owner {
         error: impl std::fmt::Display,
         detail: FailureDetail,
     ) {
+        let msg = error.to_string();
+        tracing::error!(
+            target: "deskdive::control",
+            stage = ?detail.stage,
+            kind = ?detail.kind,
+            detail = %msg,
+            "pause_failure"
+        );
+        crate::models::brain::gemini_duplex::console_event(
+            "error",
+            format!("{:?}/{:?}: {msg}", detail.stage, detail.kind),
+        );
         self.status.error_pause = self.status.pause_cause.is_none();
         self.record_outcome(CommandOutcome::Failed);
         self.report.failure = Some(detail);
         let _ = self.interrupt(Paused).await;
-        self.report_error(error);
+        self.report_error(msg);
     }
 
     pub(super) async fn pause_with_error(&mut self, error: impl std::fmt::Display) {

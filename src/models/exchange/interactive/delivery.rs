@@ -154,7 +154,13 @@ impl Session {
             CapturePriority::Inference
         });
         let due = self.pacer.due_at(Instant::now())?;
-        let due = self.next_request.map_or(due, |next| next.max(due));
+        // Post-action verification frames must capture immediately instead of
+        // waiting behind the 1 Hz background video cadence timer.
+        let due = if self.visual.is_some() {
+            due
+        } else {
+            self.next_request.map_or(due, |next| next.max(due))
+        };
         (due < current.deadline?).then_some(due)
     }
 

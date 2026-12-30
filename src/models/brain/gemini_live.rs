@@ -7,8 +7,8 @@ use super::{
     ModelError, MotorMode, ProfileConfig,
     gemini_duplex::{
         DIRECT_CONTROL_GUIDANCE, GROUNDED_CONTROL_GUIDANCE, LOG_JSON_MAX_BYTES,
-        MAX_AUTONOMOUS_NUDGES, compact_json_for_log, describe_tool_action, is_stop_phrase,
-        log_transcript, task_done_declaration,
+        MAX_AUTONOMOUS_NUDGES, compact_json_for_log, console_event, describe_tool_action,
+        is_stop_phrase, log_transcript, task_done_declaration,
     },
     media, tools,
     transport::{Socket, Transport, invalid_response, receive_live as receive, send},
@@ -250,6 +250,10 @@ impl InteractiveWire for GeminiLive {
                 tools_enabled,
                 "SESSION_STARTED"
             );
+            console_event(
+                "session",
+                format!("Connected ({}, bidi, tools={tools_enabled})", self.model),
+            );
             negotiate(
                 &ack["setupComplete"],
                 InteractiveCapabilities {
@@ -342,6 +346,25 @@ impl InteractiveWire for GeminiLive {
                             result = %result_summary,
                             "TOOL_RESULT"
                         );
+                        let status = answer
+                            .output
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ok");
+                        let detail = answer
+                            .output
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(|r| format!(" ({r})"))
+                            .or_else(|| {
+                                answer
+                                    .output
+                                    .get("elapsed_ms")
+                                    .and_then(Value::as_u64)
+                                    .map(|ms| format!(" ({ms}ms)"))
+                            })
+                            .unwrap_or_default();
+                        console_event("result", format!("{} -> {status}{detail}", answer.name));
                         let response = if answer.correction {
                             answer.output
                         } else {
@@ -434,6 +457,7 @@ impl InteractiveWire for GeminiLive {
                     self.live.active_goal = None;
                     self.live.autonomous_nudges = 0;
                     crate::overlay::caption_hud::show(summary);
+                    console_event("done", summary);
                     tracing::info!(
                         target: "deskdive::models::duplex",
                         needs_user,
@@ -454,6 +478,7 @@ impl InteractiveWire for GeminiLive {
                 if name == "inspect"
                     && let Some(frame) = &self.live.latest_frame_b64
                 {
+                    console_event("screen", "Sent fresh screenshot (0ms)");
                     tracing::info!(
                         target: "deskdive::models::duplex",
                         call_id = id,
@@ -478,7 +503,9 @@ impl InteractiveWire for GeminiLive {
                     continue;
                 }
                 let args_summary = compact_json_for_log(&args, LOG_JSON_MAX_BYTES);
-                crate::overlay::caption_hud::show_action(&describe_tool_action(name, &args));
+                let action_label = describe_tool_action(name, &args);
+                crate::overlay::caption_hud::show_action(&action_label);
+                console_event("action", &action_label);
                 tracing::info!(
                     target: "deskdive::models::duplex",
                     call_id = id,
@@ -565,6 +592,10 @@ impl InteractiveWire for GeminiLive {
             {
                 self.live.autonomous_nudges = self.live.autonomous_nudges.saturating_add(1);
                 let step = self.live.autonomous_nudges;
+                console_event(
+                    "auto",
+                    format!("{step}/{MAX_AUTONOMOUS_NUDGES} continuing: {goal}"),
+                );
                 tracing::info!(
                     target: "deskdive::models::duplex",
                     nudge = step,

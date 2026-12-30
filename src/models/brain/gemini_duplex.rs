@@ -245,12 +245,30 @@ pub(super) fn compact_json_for_log(value: &Value, max_bytes: usize) -> String {
     out
 }
 
+/// Emit a concise live line to stderr when `DESKDIVE_CONSOLE_EVENTS=1` is set
+/// (kept silent in `--json` and unit-test runs).
+pub(crate) fn console_event(tag: &str, msg: impl std::fmt::Display) {
+    if cfg!(test) {
+        return;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("DESKDIVE_CONSOLE_EVENTS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+    });
+    if enabled {
+        eprintln!("[{tag}] {msg}");
+    }
+}
+
 pub(super) fn log_transcript(source: &str, text: &str) {
     let mut rest = text.trim();
     if rest.is_empty() {
         return;
     }
     let is_user = source == "user";
+    console_event(if is_user { "you" } else { "model" }, rest);
     while !rest.is_empty() {
         let split = if rest.len() <= LOG_TEXT_CHUNK_BYTES {
             rest.len()
