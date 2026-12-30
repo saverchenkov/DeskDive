@@ -1354,6 +1354,7 @@ impl Session {
                     if let Destination::Brain(events) = destination
                         && self.eligible()
                     {
+                        self.pending_nudge = None;
                         self.response.advance();
                         self.revoke();
                         self.interrupted = false;

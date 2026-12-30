@@ -1123,9 +1123,41 @@ impl<D: Driver> Action<'_, D> {
                     self.set(Held::Key(key.clone()), true)?;
                     tokio::task::yield_now().await;
                 }
+                // Games poll key state at 60 Hz (16.7 ms/frame); a 0 ms press/release
+                // registers zero movement frames. Hold standalone movement keys longer
+                // and ordinary keys for at least ~2.5 frames outside unit tests.
+                let hold_ms = if cfg!(test) {
+                    0
+                } else if chord.len() == 1
+                    && matches!(
+                        chord[0].to_ascii_lowercase().as_str(),
+                        "w" | "a"
+                            | "s"
+                            | "d"
+                            | "up"
+                            | "down"
+                            | "left"
+                            | "right"
+                            | "arrowup"
+                            | "arrowdown"
+                            | "arrowleft"
+                            | "arrowright"
+                    )
+                {
+                    400
+                } else {
+                    40
+                };
+                let wait_res = if hold_ms > 0 {
+                    self.wait_until(Instant::now() + Duration::from_millis(hold_ms))
+                        .await
+                } else {
+                    Ok(())
+                };
                 for key in chord.iter().rev() {
-                    self.set(Held::Key(key.clone()), false)?;
+                    let _ = self.set(Held::Key(key.clone()), false);
                 }
+                wait_res?;
             }
             Primitive::HoldKey { chord, hold_ms } => {
                 if chord.is_empty() || chord.iter().any(String::is_empty) {

@@ -261,6 +261,11 @@ pub(in crate::models) trait InteractiveWire: Send + Sync {
     fn allows_tool(&self, _name: &str) -> bool {
         true
     }
+    /// Optional continuation prompt when a live model stays silent after a
+    /// tool result while an autonomous user goal is still active.
+    fn stall_nudge(&mut self) -> Option<String> {
+        None
+    }
     fn setup<'a>(
         &'a mut self,
         socket: &'a mut Socket,
@@ -1330,7 +1335,20 @@ impl Live {
             let demand = session.demand_at();
             let nudge_at = session.pending_nudge.as_ref().map(|(at, _)| *at);
             tokio::select! {
-                _ = tokio::time::sleep_until(watchdog.unwrap_or(next_frame)), if watchdog.is_some() => {},
+                _ = tokio::time::sleep_until(watchdog.unwrap_or(next_frame)), if watchdog.is_some() => {
+                    if matches!(destination, Destination::Brain(_))
+                        && session.capabilities.max_fps.is_some()
+                        && session.pending.is_empty()
+                        && session.visual.is_none()
+                        && session.pending_nudge.is_none()
+                        && !session.interrupted
+                        && session.eligible()
+                        && let Some(prompt) = connection.wire.stall_nudge()
+                    {
+                        session.pending_nudge =
+                            Some((Instant::now() + Duration::from_secs(2), prompt));
+                    }
+                },
                 _ = tokio::time::sleep_until(nudge_at.unwrap_or(next_frame)),
                     if nudge_at.is_some()
                         && open

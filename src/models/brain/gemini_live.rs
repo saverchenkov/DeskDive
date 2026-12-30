@@ -275,6 +275,29 @@ impl InteractiveWire for GeminiLive {
         AudioPolicy::Continuous
     }
 
+    fn stall_nudge(&mut self) -> Option<String> {
+        if self.live.pending_tool_calls || self.live.autonomous_nudges >= MAX_AUTONOMOUS_NUDGES {
+            return None;
+        }
+        let goal = self.live.active_goal.clone()?;
+        self.live.autonomous_nudges = self.live.autonomous_nudges.saturating_add(1);
+        let step = self.live.autonomous_nudges;
+        console_event(
+            "auto",
+            format!("{step}/{MAX_AUTONOMOUS_NUDGES} resuming after silence: {goal}"),
+        );
+        tracing::info!(
+            target: "deskdive::models::duplex",
+            nudge = step,
+            reason = "silent_stall",
+            goal = %goal,
+            "AUTO_CONTINUE"
+        );
+        Some(format!(
+            "[AUTO-CONTINUE {step}/{MAX_AUTONOMOUS_NUDGES}] Active goal: \"{goal}\". Check the attached current desktop screenshot. If visually complete or blocked, call task_done now; otherwise immediately execute the next desktop action without waiting."
+        ))
+    }
+
     fn interrupted(&mut self) {
         self.flush_user_transcript();
         self.flush_model_transcript();
